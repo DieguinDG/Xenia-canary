@@ -11,10 +11,39 @@
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/xam_private.h"
+#include "xenia/kernel/xenumerator.h"
 
 namespace xe {
 namespace kernel {
 namespace xam {
+
+dword_result_t XamProfileCreateEnumerator_entry(dword_t device_id,
+                                                lpdword_t handle_ptr) {
+  if (!handle_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  auto e =
+      object_ref<ProfileEnumerator>(new ProfileEnumerator(kernel_state(), 1));
+
+  auto result =
+      e->Initialize(XUserIndexAny, 0xFE, 0x23001, 0x23003, 0, 0x28, nullptr);
+
+  if (XFAILED(result)) {
+    return result;
+  }
+
+  const auto& accounts =
+      kernel_state()->xam_state()->profile_manager()->GetAccounts();
+
+  for (const auto& [xuid, account] : *accounts) {
+    e->AppendItem({xuid, account, 1});
+  }
+
+  *handle_ptr = e->handle();
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamProfileCreateEnumerator, kNone, kImplemented);
 
 dword_result_t XamProfileFindAccount_entry(
     qword_t offline_xuid, pointer_t<X_XAMACCOUNTINFO> account_ptr,

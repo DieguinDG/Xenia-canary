@@ -114,8 +114,13 @@ dword_result_t XamCreateEnumeratorHandle_entry(
   uint32_t enum_handle = 0;
   X_STATUS result = 0;
 
+  // 58039 offline: Crackdown, guitar hero 5, guitar hero world, GOW 2
+  // 58042 offline: GOW Judgement
+
   switch (open_message) {
     case XMPCreateUserPlaylistEnumeratorMessage: {
+      // Games used in:
+      // 494707D4
       result = XMPCreateUserPlaylistEnumeratorHandle(
           user_index, app_id, open_message, close_message, extra_size,
           item_count, flags, enum_handle);
@@ -151,6 +156,9 @@ dword_result_t XamGetPrivateEnumStructureFromHandle_entry(
   // It's released in ObDereferenceObject.
   e->RetainHandle();
 
+  // TODO:
+  // Enumerator objects don't have X_DISPATCH_HEADER currently it's included in
+  // object, but should be removed.
   if (out_object_ptr.guest_address()) {
     *out_object_ptr = e->guest_object();
   }
@@ -158,34 +166,6 @@ dword_result_t XamGetPrivateEnumStructureFromHandle_entry(
   return X_STATUS_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamGetPrivateEnumStructureFromHandle, kNone, kImplemented);
-
-dword_result_t XamProfileCreateEnumerator_entry(dword_t device_id,
-                                                lpdword_t handle_ptr) {
-  if (!handle_ptr) {
-    return X_ERROR_INVALID_PARAMETER;
-  }
-
-  auto e =
-      object_ref<ProfileEnumerator>(new ProfileEnumerator(kernel_state(), 1));
-
-  auto result =
-      e->Initialize(XUserIndexAny, 0xFE, 0x23001, 0x23003, 0, 0x28, nullptr);
-
-  if (XFAILED(result)) {
-    return result;
-  }
-
-  const auto& accounts =
-      kernel_state()->xam_state()->profile_manager()->GetAccounts();
-
-  for (const auto& [xuid, account] : *accounts) {
-    e->AppendItem({xuid, account, 1});
-  }
-
-  *handle_ptr = e->handle();
-  return X_ERROR_SUCCESS;
-}
-DECLARE_XAM_EXPORT1(XamProfileCreateEnumerator, kNone, kImplemented);
 
 dword_result_t XamProfileEnumerate_entry(dword_t handle, dword_t flags,
                                          lpvoid_t buffer,
