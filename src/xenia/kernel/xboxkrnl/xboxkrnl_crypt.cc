@@ -130,7 +130,7 @@ void XeCryptShaUpdate_entry(pointer_t<XECRYPT_SHA_STATE> sha_state,
 
   StoreSha1(&sha, sha_state);
 }
-DECLARE_XBOXKRNL_EXPORT1(XeCryptShaUpdate, kNone, kImplemented);
+DECLARE_XBOXKRNL_EXPORT2(XeCryptShaUpdate, kNone, kImplemented, kHighFrequency);
 
 void XeCryptShaFinal_entry(pointer_t<XECRYPT_SHA_STATE> sha_state,
                            pointer_t<uint8_t> out, dword_t out_size) {
@@ -776,11 +776,11 @@ DECLARE_XBOXKRNL_EXPORT1(XeCryptHmacSha, kNone, kImplemented);
 
 // Keys
 // TODO: Array of keys we need
-
-// Retail key 0x19
-static constexpr uint8_t key19[] = {0xE1, 0xBC, 0x15, 0x9C, 0x73, 0xB1,
-                                    0xEA, 0xE9, 0xAB, 0x31, 0x70, 0xF3,
-                                    0xAD, 0x47, 0xEB, 0xF3};
+static std::map<uint32_t, std::vector<uint8_t>> key_storage = {
+    // Retail key 0x19
+    {0x19,
+     std::vector<uint8_t>({0xE1, 0xBC, 0x15, 0x9C, 0x73, 0xB1, 0xEA, 0xE9, 0xAB,
+                           0x31, 0x70, 0xF3, 0xAD, 0x47, 0xEB, 0xF3})}};
 
 dword_result_t XeKeysHmacSha_entry(dword_t key_num, lpvoid_t inp_1,
                                    dword_t inp_1_size, lpvoid_t inp_2,
@@ -788,8 +788,8 @@ dword_result_t XeKeysHmacSha_entry(dword_t key_num, lpvoid_t inp_1,
                                    dword_t inp_3_size, lpvoid_t out,
                                    dword_t out_size) {
   const uint8_t* key = nullptr;
-  if (key_num == 0x19) {
-    key = key19;
+  if (key_storage.contains(key_num)) {
+    key = key_storage[key_num].data();
   }
 
   if (key) {
@@ -825,6 +825,29 @@ dword_result_t XeKeysAesCbcUsingKey_entry(lpvoid_t obscured_key,
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(XeKeysAesCbcUsingKey, kNone, kImplemented);
+
+dword_result_t XeKeysAesCbc_entry(dword_t key_id, lpvoid_t input_ptr,
+                                  dword_t input_size, lpvoid_t out_ptr,
+                                  lpvoid_t feed_ptr, dword_t encrypt) {
+  if (!key_storage.contains(key_id)) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+
+  uint8_t* real_feed_ptr = feed_ptr;
+  if (!feed_ptr) {
+    std::array<uint8_t, 0x10> feed_data = {};
+    memset(feed_data.data(), 0, feed_data.size());
+    real_feed_ptr = feed_data.data();
+  }
+
+  XECRYPT_AES_STATE aes;
+  XeCryptAesKey_entry(&aes, key_storage[key_id].data());
+  XeCryptAesCbc_entry(&aes, input_ptr, input_size, out_ptr, real_feed_ptr,
+                      encrypt);
+
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysAesCbc, kNone, kImplemented);
 
 dword_result_t XeKeysObscureKey_entry(lpvoid_t input, lpvoid_t output) {
   // Based on HvxKeysObscureKey
@@ -869,6 +892,26 @@ dword_result_t XeKeysGetConsoleType_entry(lpdword_t type_out) {
 }
 
 DECLARE_XBOXKRNL_EXPORT1(XeKeysGetConsoleType, kNone, kImplemented);
+
+dword_result_t XeKeysSetKey_entry(dword_t key_id, lpvoid_t key_buffer,
+                                  dword_t size) {
+  if (!key_buffer) {
+    return X_STATUS_SUCCESS;
+  }
+
+  std::vector<uint8_t> key;
+  key.resize(size);
+
+  // Deobscure key
+  XECRYPT_AES_STATE aes;
+  XeCryptAesKey_entry(&aes, (uint8_t*)xe_key_obfuscation_key);
+  XeCryptAesEcb_entry(&aes, key_buffer, key.data(), 0);
+
+  key_storage.emplace(key_id, key);
+
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysSetKey, kNone, kImplemented);
 
 }  // namespace xboxkrnl
 }  // namespace kernel
