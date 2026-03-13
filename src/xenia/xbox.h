@@ -81,6 +81,7 @@ typedef uint32_t X_STATUS;
 #define X_STATUS_NOT_FOUND                              ((X_STATUS)0xC0000225L)
 #define X_STATUS_DRIVER_ORDINAL_NOT_FOUND               ((X_STATUS)0xC0000262L)
 #define X_STATUS_DRIVER_ENTRYPOINT_NOT_FOUND            ((X_STATUS)0xC0000263L)
+#define X_STATUS_DISK_REPAIR_DISABLED                   ((X_STATUS)0xC0000800)
 
 // Win32 error codes (ERROR_*)
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ms681381(v=vs.85).aspx
