@@ -11,6 +11,7 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_flags.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/nui.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/ui/imgui_dialog.h"
@@ -42,7 +43,7 @@ struct X_NUI_DEVICE_STATUS {
   xe::be<uint32_t> unk1;
   xe::be<uint32_t> unk2;
   xe::be<uint32_t> status;
-  xe::be<uint32_t> unk4;
+  xe::be<uint32_t> serial_number_ptr;  // 0x12 for number & \0\0
   xe::be<uint32_t> unk5;
 };
 static_assert(sizeof(X_NUI_DEVICE_STATUS) == 24, "Size matters");
@@ -114,8 +115,14 @@ DECLARE_XAM_EXPORT1(XamNuiSkeletonGetBestSkeletonIndex, kNone, kStub);
 /* XamNuiCamera Notes
    - most require message calls to xam in 0x0002Bxxx area
 */
+dword_result_t XamNuiCameraTiltSetCallback_entry(dword_t callback) {
+  kernel_state()->nui()->SetCallback(callback);
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraTiltSetCallback, kNone, kStub);
 
-dword_result_t XamNuiCameraTiltGetStatus_entry(lpvoid_t unk) {
+dword_result_t XamNuiCameraTiltGetStatus_entry(
+    pointer_t<X_NUI_TILT_STATUS> tilt_status) {
   /* Notes:
      - Used by XamNuiCameraElevationGetAngle, and XamNuiCameraSetFlags
      - if it returns anything greater than -1 then both above functions continue
@@ -123,7 +130,11 @@ dword_result_t XamNuiCameraTiltGetStatus_entry(lpvoid_t unk) {
      - unk2
      - Ghidra decompile fails
   */
-  return X_E_FAIL;
+  tilt_status.Zero();
+
+  XELOGD("XamNuiCameraTiltGetStatus: Fake Success");
+
+  return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraTiltGetStatus, kNone, kStub);
 
@@ -132,8 +143,10 @@ dword_result_t XamNuiCameraElevationGetAngle_entry(lpqword_t unk1,
   /* Notes:
      - Xam 12611 does not show what unk1 is used for (Ghidra)
   */
-  uint32_t tilt_status[] = {0x58745373, 0x50};  // (XtSs)? & bytes to copy
-  X_STATUS result = XamNuiCameraTiltGetStatus_entry(tilt_status);
+  X_NUI_TILT_STATUS tilt_status;
+  tilt_status.buffer_size = 0x50;
+  tilt_status.unk2 = 0x58745373;  // (XtSs)?
+  X_STATUS result = XamNuiCameraTiltGetStatus_entry(&tilt_status);
   if (XSUCCEEDED(result)) {
     // operation here
     // *unk1 = output1
@@ -145,33 +158,27 @@ DECLARE_XAM_EXPORT1(XamNuiCameraElevationGetAngle, kNone, kStub);
 
 dword_result_t XamNuiCameraGetTiltControllerType_entry() {
   /* Notes:
-     - undefined unk[8]
-     - undefined8 local_28;
-     - undefined8 local_20;
-     - undefined8 local_18;
-     - undefined4 local_10;
-     - local_20 = 0;
-     - local_18 = 0;
-     - local_10 = 0;
-     - local_28 = 0xf030000000000;
-     - calls DetroitDeviceRequest(unk) -> result
-     - returns (ulonglong)(LZCOUNT(result) << 0x20) >> 0x25
+     - calls DetroitDeviceRequest to check for kinect
+     - (LZCOUNT(result) << 0x20) >> 0x25;
+     - returns true or false for device connected
   */
-  return X_E_FAIL;
+  const bool kinect_initialized =
+      kernel_state()->xconfig()->ReadSetting<uint32_t>(
+          X_CONFIG_CATEGORY::XCONFIG_USER_CATEGORY, XCONFIG_USER_RETAIL_FLAGS) &
+      X_RETAIL_FLAGS::KinectInitialized;
+  return kinect_initialized;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraGetTiltControllerType, kNone, kStub);
 
 dword_result_t XamNuiCameraSetFlags_entry(qword_t unk1, dword_t unk2) {
-  /* Notes:
-     - if XamNuiCameraGetTiltControllerType returns 1 then operation is done
-     - else 0xffffffff8007048f
-  */
   X_STATUS result = X_E_DEVICE_NOT_CONNECTED;
   int Controller_Type = XamNuiCameraGetTiltControllerType_entry();
 
-  if (Controller_Type == 1) {
-    uint32_t tilt_status[] = {0x58745373, 0x50};  // (XtSs)? & bytes to copy
-    result = XamNuiCameraTiltGetStatus_entry(tilt_status);
+  if (Controller_Type) {
+    X_NUI_TILT_STATUS tilt_status;
+    tilt_status.buffer_size = 0x50;
+    tilt_status.unk2 = 0x58745373;  // (XtSs)?
+    result = XamNuiCameraTiltGetStatus_entry(&tilt_status);
     if (XSUCCEEDED(result)) {
       // op here
       // result =
@@ -228,36 +235,22 @@ DECLARE_XAM_EXPORT2(XamIsNatalPlaybackEnabled, kNone, kStub, kHighFrequency);
 
 dword_result_t XamNuiIsChatMicEnabled_entry() {
   /* Notes:
-     - calls a second function with a param of uint local_20 [4];
-     - Second function calls ExGetXConfigSetting(7,9,local_30,0x1c,local_40);
-     - Result is sent to *local_20[0] = ^
-     - Once sent back to XamNuiIsChatMicEnabled it looks for byte that
-     correlates to NUI mic setting
-     - return uVar2 = (~(ulonglong)local_20[0] << 0x20) >> 0x23 & 1;
-     - unless the second function returns something -1 or less then
-     XamNuiIsChatMicEnabled 1
+     - call ExGetXConfigSetting(7,9,&xconfig_nui,0x1c,local_40);
+     - check xconfig_nui.flag & 0x8
+     - return True or false based on result
   */
   return false;
 }
 DECLARE_XAM_EXPORT1(XamNuiIsChatMicEnabled, kNone, kImplemented);
 
-/* HUD Notes:
-   - XamNuiHudGetEngagedTrackingID, XamNuiHudIsEnabled,
-   XamNuiHudSetEngagedTrackingID, XamNuiHudInterpretFrame, and
-   XamNuiHudGetEngagedEnrollmentIndex all utilize the same data address
-   - engaged_tracking_id set second param of XamShowNuiTroubleshooterUI
-*/
-uint32_t nui_unknown_1 = 0;
-uint32_t engaged_tracking_id = 0;
-char nui_unknown_2 = '\0';
-
 dword_result_t XamNuiHudSetEngagedTrackingID_entry(dword_t id) {
+  auto nui_ = kernel_state()->nui();
   if (!id) {
     return X_STATUS_SUCCESS;
   }
 
-  if (nui_unknown_1 != 0) {
-    engaged_tracking_id = id;
+  if (nui_->GetUnknown1() != 0) {
+    nui_->SetEngagedTrackingId(id);
     return X_STATUS_SUCCESS;
   }
 
@@ -266,8 +259,9 @@ dword_result_t XamNuiHudSetEngagedTrackingID_entry(dword_t id) {
 DECLARE_XAM_EXPORT1(XamNuiHudSetEngagedTrackingID, kNone, kImplemented);
 
 qword_result_t XamNuiHudGetEngagedTrackingID_entry() {
-  if (nui_unknown_1 != 0) {
-    return engaged_tracking_id;
+  auto nui_ = kernel_state()->nui();
+  if (nui_->GetUnknown1() != 0) {
+    return nui_->GetEngagedTrackingId();
   }
 
   return X_STATUS_SUCCESS;
@@ -275,27 +269,22 @@ qword_result_t XamNuiHudGetEngagedTrackingID_entry() {
 DECLARE_XAM_EXPORT1(XamNuiHudGetEngagedTrackingID, kNone, kImplemented);
 
 dword_result_t XamNuiHudIsEnabled_entry() {
-  /* Notes:
-     - checks if XamNuiIsDeviceReady false, if nui_unknown_1 exists, and
-     nui_unknown_2 is equal to null terminated string
-     - only returns true if one check fails and allows for other NUI functions
-     to progress
-  */
+  auto nui_ = kernel_state()->nui();
   bool result = XamNuiIsDeviceReady_entry();
-  if (nui_unknown_1 != 0 && nui_unknown_2 != '\0' && result) {
+  if (nui_->GetUnknown1() != 0 && nui_->GetUnknown2() != '\0' && result) {
     return true;
   }
   return false;
 }
 DECLARE_XAM_EXPORT1(XamNuiHudIsEnabled, kNone, kImplemented);
 
-uint32_t XeXamNuiHudCheck(dword_t unk1) {
+uint32_t XeXamNuiHudCheck(dword_t tracking_id) {
   uint32_t check = XamNuiHudIsEnabled_entry();
   if (check == 0) {
     return X_ERROR_ACCESS_DENIED;
   }
 
-  check = XamNuiHudSetEngagedTrackingID_entry(unk1);
+  check = XamNuiHudSetEngagedTrackingID_entry(tracking_id);
   if (check != 0) {
     return X_ERROR_FUNCTION_FAILED;
   }
@@ -303,27 +292,17 @@ uint32_t XeXamNuiHudCheck(dword_t unk1) {
 }
 
 dword_result_t XamNuiHudGetInitializeFlags_entry() {
-  /* HUD_Flags Notes:
-     - set by 0x2B003
-     - set to 0 by unnamed func alongside version_id
-     - known values:
-       - 0x40000000
-       - 0x200
-  */
-  return 0;
+  return kernel_state()->nui()->GetHudFlags();
 }
 DECLARE_XAM_EXPORT1(XamNuiHudGetInitializeFlags, kNone, kImplemented);
 
 void XamNuiHudGetVersions_entry(lpqword_t unk1, lpqword_t unk2) {
-  /* version_id Notes:
-     - set by 0x2B003
-     - set to 0 by unnamed func alongside HUD_Flags
-  */
+  auto nui_ = kernel_state()->nui();
   if (unk1) {
-    *unk1 = 0;
+    *unk1 = nui_->GetNUIVerID(0);
   }
   if (unk2) {
-    *unk2 = 0;
+    *unk2 = nui_->GetNUIVerID(1);
   }
 }
 DECLARE_XAM_EXPORT1(XamNuiHudGetVersions, kNone, kImplemented);
@@ -388,7 +367,7 @@ dword_result_t XamShowNuiHardwareRequiredUI_entry(unknown_t unk1) {
 }
 DECLARE_XAM_EXPORT1(XamShowNuiHardwareRequiredUI, kNone, kImplemented);
 
-dword_result_t XamShowNuiGuideUI_entry(unknown_t unk1, unknown_t unk2) {
+dword_result_t XamShowNuiGuideUI_entry(dword_t tracking_id, unknown_t unk2) {
   /* Notes:
    - calls an unnamed function that checks XamNuiHudIsEnabled and
    XamNuiHudSetEngagedTrackingID
@@ -402,7 +381,7 @@ dword_result_t XamShowNuiGuideUI_entry(unknown_t unk1, unknown_t unk2) {
   */
 
   // decompiler error stops me from knowing which param gets used here
-  uint32_t result = XeXamNuiHudCheck(0);
+  uint32_t result = XeXamNuiHudCheck(tracking_id);
   if (!result) {
     // operations here
     // XMsgSystemProcessCall(0xfe,0x21030, undefined local_30[8] ,0xc);
@@ -414,14 +393,13 @@ DECLARE_XAM_EXPORT1(XamShowNuiGuideUI, kNone, kStub);
 /* XamNuiIdentity Notes:
    - most require message calls to xam in 0x0002Cxxx area
 */
-uint64_t NUI_Session_Id = 0;
-
 qword_result_t XamNuiIdentityGetSessionId_entry() {
-  if (NUI_Session_Id == 0) {
+  auto nui_ = kernel_state()->nui();
+  if (nui_->GetSessionId() == 0) {
     // xboxkrnl::XeCryptRandom_entry(NUI_Session_Id, 8);
-    NUI_Session_Id = 0xDEADF00DDEADF00D;
+    nui_->SetSessionId(0xDEADF00DDEADF00D);
   }
-  return NUI_Session_Id;
+  return nui_->GetSessionId();
 }
 DECLARE_XAM_EXPORT1(XamNuiIdentityGetSessionId, kNone, kImplemented);
 
