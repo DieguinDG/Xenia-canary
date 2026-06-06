@@ -373,6 +373,12 @@ struct X_STATS_DETAILS {
 };
 static_assert_size(X_STATS_DETAILS, 8 + kStatsMaxAmount * 2);
 
+struct XAM_TASK_ARGS {
+  be<uint32_t> flags;
+  be<uint32_t> value2;
+};
+static_assert_size(XAM_TASK_ARGS, 0x8);
+
 }  // namespace xam
 }  // namespace kernel
 }  // namespace xe
