@@ -54,6 +54,9 @@ DECLARE_bool(disable_context_promotion);
 static constexpr uint8_t xe_xex1_retail_key[16] = {
     0xA2, 0x6C, 0x10, 0xF7, 0x1F, 0xD9, 0x35, 0xE9,
     0x8B, 0x99, 0x92, 0x2C, 0xE9, 0x32, 0x15, 0x72};
+static constexpr uint8_t xe_xex1_devkit_key[16] = {
+    0xA8, 0xB0, 0x05, 0x12, 0xED, 0xE3, 0x63, 0x8D,
+    0xC6, 0x58, 0xB3, 0x10, 0x1F, 0x9F, 0x50, 0xD1};
 static constexpr uint8_t xe_xex2_retail_key[16] = {
     0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x28, 0xFD, 0xC3,
     0x40, 0x58, 0x3F, 0xBB, 0x08, 0x96, 0xBF, 0x91};
@@ -953,8 +956,10 @@ bool XexModule::Load(const std::string_view name, const std::string_view path,
   // We'll try using both XEX2 keys to see if any give a valid PE
   int result_code = ReadImage(xex_addr, xex_length, xe_xex2_retail_key);
   if (result_code) {
-    XELOGW("XEX load failed with code {}, trying with devkit encryption key...",
-           result_code);
+    XELOGW(
+        "XEX load failed with code {}, trying with xex2 devkit encryption "
+        "key...",
+        result_code);
 
     result_code = ReadImage(xex_addr, xex_length, xe_xex2_devkit_key);
     if (result_code) {
@@ -963,8 +968,16 @@ bool XexModule::Load(const std::string_view name, const std::string_view path,
 
       result_code = ReadImage(xex_addr, xex_length, xe_xex1_retail_key);
       if (result_code) {
-        XELOGE("XEX load failed with code {}", result_code);
-        return false;
+        XELOGE(
+            "XEX load failed with code {}, trying with xex1 devkit encryption "
+            "key...",
+            result_code);
+
+        result_code = ReadImage(xex_addr, xex_length, xe_xex1_devkit_key);
+        if (result_code) {
+          XELOGE("XEX load failed with code {}", result_code);
+          return false;
+        }
       }
     }
   }
