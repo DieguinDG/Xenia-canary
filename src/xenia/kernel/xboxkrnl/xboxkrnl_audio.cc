@@ -8,6 +8,7 @@
  */
 
 #include "xenia/apu/audio_system.h"
+#include "xenia/base/clock.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -107,6 +108,61 @@ dword_result_t XAudioSubmitRenderDriverFrame_entry(lpunknown_t driver_ptr,
 }
 DECLARE_XBOXKRNL_EXPORT2(XAudioSubmitRenderDriverFrame, kAudio, kImplemented,
                          kHighFrequency);
+
+dword_result_t XAudioRegisterRenderDriverMECClient_entry(
+    unknown_t callback_ptr, lpdword_t driver_ptr) {
+  if (driver_ptr) {
+    *driver_ptr = 0x4D454300;  // "MEC\0"
+  }
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XAudioRegisterRenderDriverMECClient, kAudio, kStub);
+
+dword_result_t XAudioUnregisterRenderDriverMECClient_entry(dword_t driver) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XAudioUnregisterRenderDriverMECClient, kAudio, kStub);
+
+dword_result_t XAudioCaptureRenderDriverFrame_entry(
+    unknown_t driver, unknown_t samples, unknown_t r5, unknown_t r6,
+    unknown_t r7, unknown_t r8) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT2(XAudioCaptureRenderDriverFrame, kAudio, kStub,
+                         kHighFrequency);
+
+dword_result_t XAudioGetRenderDriverTic_entry() {
+  return static_cast<uint32_t>(Clock::QueryGuestTickCount());
+}
+DECLARE_XBOXKRNL_EXPORT2(XAudioGetRenderDriverTic, kAudio, kStub,
+                         kHighFrequency);
+
+dword_result_t XAudioGetUnderrunCount_entry(unknown_t driver,
+                                            lpdword_t out_count) {
+  if (out_count) {
+    *out_count = 0;
+  }
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XAudioGetUnderrunCount, kAudio, kStub);
+
+dword_result_t DrvSetMicArrayStartCallback_entry(unknown_t callback,
+                                                 unknown_t context) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(DrvSetMicArrayStartCallback, kAudio, kStub);
+
+dword_result_t DrvSetAudioLatencyCallback_entry(unknown_t callback,
+                                                unknown_t context) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(DrvSetAudioLatencyCallback, kAudio, kStub);
+
+dword_result_t XAudioSetProcessFrameCallback_entry(unknown_t callback,
+                                                   unknown_t context) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XAudioSetProcessFrameCallback, kAudio, kStub);
 
 }  // namespace xboxkrnl
 }  // namespace kernel

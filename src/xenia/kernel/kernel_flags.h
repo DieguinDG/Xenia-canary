@@ -13,5 +13,10 @@
 
 DECLARE_bool(headless);
 DECLARE_bool(log_high_frequency_kernel_calls);
+DECLARE_bool(xam_nui_fake_connected);
+DECLARE_bool(xam_nui_use_real_kinect);
+DECLARE_string(xam_nui_backend);
+DECLARE_int32(xam_nui_initial_skeleton_wait_ms);
+DECLARE_int32(xam_nui_skeleton_tracking_flags);
 
 #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_

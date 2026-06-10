@@ -7,6 +7,9 @@
  ******************************************************************************
  */
 
+#include <atomic>
+#include <array>
+#include <cstring>
 #include <ranges>
 
 #include "xenia/emulator.h"
@@ -94,6 +97,380 @@ DEFINE_int32(priority_class, 0,
 
 namespace xe {
 using namespace xe::literals;
+
+namespace kernel {
+namespace xam {
+uint32_t GetEngagedNuiTrackingId();
+uint32_t GetNuiTrackedSkeletonCount();
+uint32_t GetNuiInjectionState();
+bool WriteNuiSkeletonFrameToGuest(uint32_t frame_ptr);
+bool WriteNuiSkeletonFrameToGuest(uint32_t frame_ptr, uint32_t wait_ms);
+void SetNuiSkeletonFrameEvent(uint32_t event_handle);
+void ResetNuiSkeletonFrameEvent();
+void SetNuiImageFrameEvent(uint32_t event_handle);
+void ResetNuiImageFrameEvent();
+void SetNuiColorFrameEvent(uint32_t event_handle);
+void ResetNuiColorFrameEvent();
+uint32_t GetNuiImageFrameNodeGuestAddress();
+uint32_t GetNuiImageFrameNodeRawAddress();
+uint32_t GetNuiMiniDepthImageFrameNodeGuestAddress();
+uint32_t GetNuiMiniDepthImageFrameNodeRawAddress();
+uint32_t GetNuiDepthColorSpaceImageFrameNodeGuestAddress(uint32_t image_type);
+uint32_t GetNuiDepthColorSpaceImageFrameNodeRawAddress();
+uint32_t GetNuiColorImageFrameNodeGuestAddress();
+uint32_t GetNuiColorImageFrameNodeRawAddress();
+bool IsNuiImageTextureGuestAddress(uint32_t texture);
+bool LockNuiImageTextureToGuest(uint32_t texture, uint32_t level,
+                                uint32_t locked_rect, uint32_t rect,
+                                uint32_t flags);
+}  // namespace xam
+}  // namespace kernel
+
+namespace {
+constexpr uint32_t kNuiFaultingLoadWord = 0x80000000u;
+constexpr uint32_t kNuiFrameNoData = 0x83010001u;
+constexpr uint32_t kNuiEmulatedDepthStreamHandle = 0xD0010001u;
+constexpr uint32_t kNuiEmulatedColorStreamHandle = 0xD0010002u;
+constexpr uint32_t kNuiEmulatedMiniDepthStreamHandle = 0xD0010003u;
+constexpr uint32_t kNuiEmulatedDepthColorSpaceStreamHandle = 0xD0010004u;
+
+std::atomic<uint32_t> g_nui_skeleton_get_next_frame_hook{0};
+std::atomic<uint32_t> g_nui_skeleton_tracking_enable_hook{0};
+std::atomic<uint32_t> g_nui_image_stream_open_hook{0};
+std::atomic<uint32_t> g_nui_image_stream_get_next_frame_hook{0};
+std::atomic<uint32_t> g_nui_image_stream_release_frame_hook{0};
+constexpr size_t kNuiTextureRouteCapacity = 8;
+std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
+    g_nui_d3d_texture_lock_calls{};
+std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
+    g_nui_d3d_texture_lock_targets{};
+std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
+    g_nui_d3d_texture_unlock_calls{};
+std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
+    g_nui_d3d_texture_unlock_targets{};
+
+bool NuiScanRangeReadable(Memory* memory, uint32_t address, uint32_t size) {
+  auto* heap = memory->LookupHeap(address);
+  if (!heap || heap != memory->LookupHeap(address + size - 1)) {
+    return false;
+  }
+  const auto access = heap->QueryRangeAccess(address, address + size - 1);
+  return access == xe::memory::PageAccess::kReadOnly ||
+         access == xe::memory::PageAccess::kReadWrite ||
+         access == xe::memory::PageAccess::kExecuteReadOnly ||
+         access == xe::memory::PageAccess::kExecuteReadWrite;
+}
+
+bool NuiBytesMatch(Memory* memory, uint32_t address, const uint8_t* expect,
+                   uint32_t len) {
+  if (!NuiScanRangeReadable(memory, address, len)) {
+    return false;
+  }
+  const auto* p = memory->TranslateVirtual<const uint8_t*>(address);
+  return p && std::memcmp(p, expect, len) == 0;
+}
+
+uint32_t FindNuiSkeletonGetNextFrame(Memory* memory) {
+  static const uint8_t kAnchor[8] = {0x3C, 0x60, 0x80, 0x07,
+                                     0x60, 0x63, 0x00, 0x57};
+  static const uint8_t kEntry[4] = {0x7D, 0x88, 0x02, 0xA6};
+  static const uint8_t kPre[16] = {0x94, 0x21, 0xFF, 0x60, 0x7C, 0x9A, 0x23,
+                                    0x78, 0x2B, 0x04, 0x00, 0x00, 0x40, 0x9A,
+                                    0x00, 0x14};
+  constexpr uint32_t kScanBase = 0x82000000u;
+  constexpr uint32_t kScanEnd = 0x83000000u;
+  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+    if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
+      continue;
+    }
+    const auto* base = memory->TranslateVirtual<const uint8_t*>(page);
+    if (!base) {
+      continue;
+    }
+    for (uint32_t off = 0; off + sizeof(kAnchor) <= 0x1000u; off += 4) {
+      if (std::memcmp(base + off, kAnchor, sizeof(kAnchor)) != 0) {
+        continue;
+      }
+      const uint32_t entry = (page + off) - 0x18u;
+      if (NuiBytesMatch(memory, entry, kEntry, sizeof(kEntry)) &&
+          NuiBytesMatch(memory, entry + 0x08u, kPre, sizeof(kPre))) {
+        return entry;
+      }
+    }
+  }
+  return 0;
+}
+
+uint32_t FindNuiSkeletonTrackingEnable(Memory* memory) {
+  static const uint8_t kAnchor[16] = {0x55, 0x6B, 0x05, 0xB8, 0x55, 0x6B,
+                                      0x07, 0x2C, 0x2B, 0x0B, 0x00, 0x00,
+                                      0x40, 0x9A, 0x00, 0x14};
+  static const uint8_t kEntry[4] = {0x7D, 0x88, 0x02, 0xA6};
+  static const uint8_t kErr[8] = {0x3C, 0x60, 0x83, 0x01,
+                                  0x60, 0x63, 0x00, 0x05};
+  constexpr uint32_t kScanBase = 0x82000000u;
+  constexpr uint32_t kScanEnd = 0x83000000u;
+  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+    if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
+      continue;
+    }
+    const auto* base = memory->TranslateVirtual<const uint8_t*>(page);
+    if (!base) {
+      continue;
+    }
+    for (uint32_t off = 0; off + sizeof(kAnchor) <= 0x1000u; off += 4) {
+      if (std::memcmp(base + off, kAnchor, sizeof(kAnchor)) != 0) {
+        continue;
+      }
+      const uint32_t entry = (page + off) - 0x2Cu;
+      if (NuiBytesMatch(memory, entry, kEntry, sizeof(kEntry)) &&
+          NuiBytesMatch(memory, entry + 0x3Cu, kErr, sizeof(kErr))) {
+        return entry;
+      }
+    }
+  }
+  return 0;
+}
+
+bool NuiLooksLikeFunctionEntry(Memory* memory, uint32_t entry) {
+  static const uint8_t kEntry[4] = {0x7D, 0x88, 0x02, 0xA6};
+  return NuiBytesMatch(memory, entry, kEntry, sizeof(kEntry));
+}
+
+bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
+                              uint32_t* open_out, uint32_t* get_out,
+                              uint32_t* release_out) {
+  if (!memory || !skeleton_getter || !open_out || !get_out || !release_out) {
+    return false;
+  }
+
+  struct NuiImageLayout {
+    int32_t open_offset;
+    int32_t get_offset;
+    int32_t release_offset;
+  };
+  // Known Xbox 360 SDK nuiapi.lib layouts, anchored from the signature-matched
+  // NuiSkeletonGetNextFrame entry. Every candidate is validated by the expected
+  // PPC function entry before use, so this remains independent of title IDs and
+  // absolute addresses.
+  static constexpr NuiImageLayout kLayouts[] = {
+      {0x00010450, 0x0000F8B0, 0x0000FBD8},
+      {-0x00002680, -0x000032C0, -0x00002F98},
+  };
+  for (const auto& layout : kLayouts) {
+    const uint32_t open = skeleton_getter + layout.open_offset;
+    const uint32_t get = skeleton_getter + layout.get_offset;
+    const uint32_t release = skeleton_getter + layout.release_offset;
+    if (!NuiLooksLikeFunctionEntry(memory, open) ||
+        !NuiLooksLikeFunctionEntry(memory, get) ||
+        !NuiLooksLikeFunctionEntry(memory, release)) {
+      continue;
+    }
+    *open_out = open;
+    *get_out = get;
+    *release_out = release;
+    XELOGI(
+        "NUI image stream SDK layout matched: skeleton={:08X} open={:08X} "
+        "get={:08X} release={:08X}",
+        skeleton_getter, open, get, release);
+    return true;
+  }
+  return false;
+}
+
+bool PatchNuiHookEntry(Memory* memory, uint32_t entry, const char* what) {
+  auto* heap = memory->LookupHeap(entry);
+  if (!heap) {
+    return false;
+  }
+  const uint32_t page_size = heap->page_size();
+  const uint32_t page = entry & ~(page_size - 1);
+  if (!heap->Protect(page, page_size,
+                     kMemoryProtectRead | kMemoryProtectWrite)) {
+    XELOGW("NUI {}: cannot make {:08X} writable; skipped", what, entry);
+    return false;
+  }
+  auto* code = memory->TranslateVirtual<uint8_t*>(entry);
+  const uint32_t original = xe::load_and_swap<uint32_t>(code);
+  if (original != 0x7D8802A6u) {
+    heap->Protect(page, page_size, kMemoryProtectRead);
+    XELOGW("NUI {}: unexpected first instr {:08X} @ {:08X}; skipped", what,
+           original, entry);
+    return false;
+  }
+  xe::store_and_swap<uint32_t>(code, kNuiFaultingLoadWord);
+  heap->Protect(page, page_size, kMemoryProtectRead);
+  XELOGW("NUI {} installed @ {:08X}", what, entry);
+  return true;
+}
+
+uint32_t NuiDirectBranchTarget(uint32_t address, uint32_t instruction) {
+  if ((instruction >> 26) != 18 || !(instruction & 1)) {
+    return 0;
+  }
+  int32_t displacement = static_cast<int32_t>(instruction & 0x03FFFFFC);
+  if (displacement & 0x02000000) {
+    displacement |= static_cast<int32_t>(0xFC000000);
+  }
+  return (instruction & 2) ? static_cast<uint32_t>(displacement)
+                           : address + static_cast<uint32_t>(displacement);
+}
+
+bool PatchNuiCallSite(Memory* memory, uint32_t call_site, uint32_t target,
+                      const char* what);
+
+void FindAndPatchNuiD3DTextureRoutes(Memory* memory, uint32_t consumer) {
+  // Match Xbox 360 SDK texture calls prepared from
+  // NUI_IMAGE_FRAME::pFrameTexture at offset 0x14. A prepared r5 identifies
+  // LockRect; level=0 without r5 identifies UnlockRect.
+  constexpr uint32_t kLwzR3FrameTextureMask = 0xFFE0FFFFu;
+  constexpr uint32_t kLwzR3FrameTexture = 0x80600014u;
+  constexpr uint32_t kLiR4Zero = 0x38800000u;
+  constexpr uint32_t kSetR5Mask = 0xFFE00000u;
+  constexpr uint32_t kAddiR5 = 0x38A00000u;
+  size_t lock_count = 0;
+  size_t unlock_count = 0;
+  for (uint32_t i = 1; i < 256; ++i) {
+    const uint32_t call_address = consumer + i * sizeof(uint32_t);
+    const auto* call_p = memory->TranslateVirtual<const uint8_t*>(call_address);
+    if (!call_p) {
+      break;
+    }
+    const uint32_t target = NuiDirectBranchTarget(
+        call_address, xe::load_and_swap<uint32_t>(call_p));
+    if (!target || !NuiScanRangeReadable(memory, target, sizeof(uint32_t))) {
+      continue;
+    }
+
+    bool loads_frame_texture = false;
+    bool sets_level_zero = false;
+    bool sets_locked_rect = false;
+    for (uint32_t j = 1; j <= 8 && j <= i; ++j) {
+      const auto* setup_p = memory->TranslateVirtual<const uint8_t*>(
+          call_address - j * sizeof(uint32_t));
+      if (!setup_p) {
+        break;
+      }
+      const uint32_t setup = xe::load_and_swap<uint32_t>(setup_p);
+      loads_frame_texture |=
+          (setup & kLwzR3FrameTextureMask) == kLwzR3FrameTexture;
+      sets_level_zero |= setup == kLiR4Zero;
+      sets_locked_rect |= (setup & kSetR5Mask) == kAddiR5;
+    }
+    if (!loads_frame_texture || !sets_level_zero) {
+      continue;
+    }
+
+    auto& calls = sets_locked_rect ? g_nui_d3d_texture_lock_calls
+                                   : g_nui_d3d_texture_unlock_calls;
+    auto& targets = sets_locked_rect ? g_nui_d3d_texture_lock_targets
+                                     : g_nui_d3d_texture_unlock_targets;
+    size_t& count = sets_locked_rect ? lock_count : unlock_count;
+    if (count >= kNuiTextureRouteCapacity) {
+      continue;
+    }
+    const char* what = sets_locked_rect ? "static D3DTexture_LockRect call"
+                                        : "static D3DTexture_UnlockRect call";
+    if (PatchNuiCallSite(memory, call_address, target, what)) {
+      targets[count].store(target, std::memory_order_relaxed);
+      calls[count].store(call_address, std::memory_order_relaxed);
+      ++count;
+    }
+  }
+  XELOGI("NUI texture routes installed: lock={} unlock={}", lock_count,
+         unlock_count);
+}
+
+bool FindNuiTextureRoute(
+    uint32_t guest_pc,
+    const std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>& calls,
+    const std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>& targets,
+    uint32_t* target_out) {
+  for (size_t i = 0; i < calls.size(); ++i) {
+    if (calls[i].load(std::memory_order_relaxed) == guest_pc) {
+      if (target_out) {
+        *target_out = targets[i].load(std::memory_order_relaxed);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PatchNuiCallSite(Memory* memory, uint32_t call_site, uint32_t target,
+                      const char* what) {
+  auto* heap = memory->LookupHeap(call_site);
+  if (!heap || !target) {
+    return false;
+  }
+  const uint32_t page_size = heap->page_size();
+  const uint32_t page = call_site & ~(page_size - 1);
+  if (!heap->Protect(page, page_size,
+                     kMemoryProtectRead | kMemoryProtectWrite)) {
+    XELOGW("NUI {}: cannot make {:08X} writable; skipped", what, call_site);
+    return false;
+  }
+  auto* code = memory->TranslateVirtual<uint8_t*>(call_site);
+  const uint32_t original = xe::load_and_swap<uint32_t>(code);
+  if (NuiDirectBranchTarget(call_site, original) != target) {
+    heap->Protect(page, page_size, kMemoryProtectRead);
+    XELOGW("NUI {}: unexpected call {:08X} @ {:08X}; skipped", what, original,
+           call_site);
+    return false;
+  }
+  xe::store_and_swap<uint32_t>(code, kNuiFaultingLoadWord);
+  heap->Protect(page, page_size, kMemoryProtectRead);
+  XELOGW("NUI {} installed @ {:08X} -> {:08X}", what, call_site, target);
+  return true;
+}
+
+void InstallNuiSkeletonInjector(Memory* memory) {
+  if (!memory ||
+      g_nui_skeleton_get_next_frame_hook.load(std::memory_order_relaxed)) {
+    return;
+  }
+  const uint32_t getter = FindNuiSkeletonGetNextFrame(memory);
+  if (!getter) {
+    XELOGW("NUI skeleton injector: NuiSkeletonGetNextFrame signature not found");
+    return;
+  }
+  if (PatchNuiHookEntry(memory, getter, "skeleton injector")) {
+    g_nui_skeleton_get_next_frame_hook.store(getter,
+                                             std::memory_order_relaxed);
+  }
+
+  uint32_t image_open = 0;
+  uint32_t image_get = 0;
+  uint32_t image_release = 0;
+  if (FindNuiImageStreamLayout(memory, getter, &image_open, &image_get,
+                               &image_release)) {
+    if (PatchNuiHookEntry(memory, image_open,
+                          "image stream open (NuiImageStreamOpen)")) {
+      g_nui_image_stream_open_hook.store(image_open,
+                                         std::memory_order_relaxed);
+    }
+    if (PatchNuiHookEntry(memory, image_get,
+                          "image stream getter (NuiImageStreamGetNextFrame)")) {
+      g_nui_image_stream_get_next_frame_hook.store(
+          image_get, std::memory_order_relaxed);
+    }
+    if (PatchNuiHookEntry(memory, image_release,
+                          "image stream release (NuiImageStreamReleaseFrame)")) {
+      g_nui_image_stream_release_frame_hook.store(
+          image_release, std::memory_order_relaxed);
+    }
+  } else {
+    XELOGW("NUI image stream injector: SDK layout not found");
+  }
+
+  const uint32_t tracking_enable = FindNuiSkeletonTrackingEnable(memory);
+  if (tracking_enable &&
+      PatchNuiHookEntry(memory, tracking_enable, "skeleton event capture")) {
+    g_nui_skeleton_tracking_enable_hook.store(tracking_enable,
+                                              std::memory_order_relaxed);
+  }
+}
+}  // namespace
 
 Emulator::GameConfigLoadCallback::GameConfigLoadCallback(Emulator& emulator)
     : emulator_(emulator) {
@@ -1272,10 +1649,6 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     return false;
   }
 
-  // Within range. Pause the emulator and eat the exception.
-  Pause();
-
-  // Dump information into the log.
   auto current_thread = kernel::XThread::GetCurrentThread();
   assert_not_null(current_thread);
 
@@ -1283,6 +1656,503 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   assert_not_null(guest_function);
 
   auto context = current_thread->thread_state()->context();
+  auto memory = processor()->memory();
+  auto guest_pc = guest_function->MapMachineCodeToGuestAddress(ex->pc());
+
+  const bool nui_hook_fault =
+      ex->code() == Exception::Code::kAccessViolation &&
+      ex->access_violation_operation() ==
+          Exception::AccessViolationOperation::kRead;
+
+  {
+    const uint32_t getter =
+        g_nui_skeleton_get_next_frame_hook.load(std::memory_order_relaxed);
+    if (nui_hook_fault && getter && guest_pc == getter) {
+      const uint32_t wait_ms = static_cast<uint32_t>(context->r[3]);
+      const uint32_t frame_ptr = static_cast<uint32_t>(context->r[4]);
+      const bool injected =
+          frame_ptr &&
+          kernel::xam::WriteNuiSkeletonFrameToGuest(frame_ptr, wait_ms);
+      cpu::GuestFunction* caller_fn = nullptr;
+      if (injected) {
+        const uint32_t lr = static_cast<uint32_t>(context->lr);
+        for (auto* fn : processor()->FindFunctionsWithAddress(lr)) {
+          if (fn && fn->is_guest()) {
+            caller_fn = static_cast<cpu::GuestFunction*>(fn);
+            break;
+          }
+        }
+      }
+
+      static std::atomic<uint32_t> getter_calls{0};
+      const uint32_t n =
+          getter_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 16 || (n & (n - 1)) == 0) {
+        XELOGW(
+            "NUI skeleton getter #{} @ {:08X}: wait={} frame={:08X} "
+            "injected={} state={} tracked={} engaged_id={} lr={:08X}",
+            n, getter, wait_ms, frame_ptr, injected ? 1 : 0,
+            kernel::xam::GetNuiInjectionState(),
+            kernel::xam::GetNuiTrackedSkeletonCount(),
+            kernel::xam::GetEngagedNuiTrackingId(),
+            static_cast<uint32_t>(context->lr));
+      }
+      kernel::xam::ResetNuiSkeletonFrameEvent();
+
+      if (injected && caller_fn) {
+        context->r[3] = 0;
+        ex->set_resume_pc(caller_fn->MapGuestAddressToMachineCode(
+            static_cast<uint32_t>(context->lr)));
+        return true;
+      }
+
+      context->r[12] = context->lr;
+      ex->set_resume_pc(
+          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
+      return true;
+    }
+  }
+
+  {
+    const uint32_t tracking_enable =
+        g_nui_skeleton_tracking_enable_hook.load(std::memory_order_relaxed);
+    if (nui_hook_fault && tracking_enable && guest_pc == tracking_enable) {
+      const uint32_t event_handle = static_cast<uint32_t>(context->r[3]);
+      kernel::xam::SetNuiSkeletonFrameEvent(event_handle);
+      static std::atomic<uint32_t> enable_calls{0};
+      const uint32_t n =
+          enable_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 8 || (n & (n - 1)) == 0) {
+        XELOGW(
+            "NUI skeleton tracking enable #{} @ {:08X}: hEvent={:08X} "
+            "flags={:08X}",
+            n, tracking_enable, event_handle,
+            static_cast<uint32_t>(context->r[4]));
+      }
+      context->r[12] = context->lr;
+      ex->set_resume_pc(
+          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
+      return true;
+    }
+  }
+
+  auto return_to_guest_lr = [&]() -> bool {
+    const uint32_t lr = static_cast<uint32_t>(context->lr);
+    for (auto* fn : processor()->FindFunctionsWithAddress(lr)) {
+      if (fn && fn->is_guest()) {
+        auto* caller_fn = static_cast<cpu::GuestFunction*>(fn);
+        ex->set_resume_pc(caller_fn->MapGuestAddressToMachineCode(lr));
+        return true;
+      }
+    }
+    return false;
+  };
+
+  {
+    uint32_t lock_rect_target = 0;
+    if (nui_hook_fault &&
+        FindNuiTextureRoute(guest_pc, g_nui_d3d_texture_lock_calls,
+                            g_nui_d3d_texture_lock_targets,
+                            &lock_rect_target)) {
+      const uint32_t texture = static_cast<uint32_t>(context->r[3]);
+      const bool handled = kernel::xam::LockNuiImageTextureToGuest(
+          texture, static_cast<uint32_t>(context->r[4]),
+          static_cast<uint32_t>(context->r[5]),
+          static_cast<uint32_t>(context->r[6]),
+          static_cast<uint32_t>(context->r[7]));
+      if (handled) {
+        context->lr = guest_pc + sizeof(uint32_t);
+        ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
+            guest_pc + sizeof(uint32_t)));
+        return true;
+      }
+
+      // Forward non-NUI textures to the original direct branch target.
+      context->lr = guest_pc + sizeof(uint32_t);
+      for (auto* fn : processor()->FindFunctionsWithAddress(lock_rect_target)) {
+        if (fn && fn->is_guest()) {
+          auto* target_fn = static_cast<cpu::GuestFunction*>(fn);
+          ex->set_resume_pc(
+              target_fn->MapGuestAddressToMachineCode(lock_rect_target));
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  {
+    uint32_t unlock_rect_target = 0;
+    if (nui_hook_fault &&
+        FindNuiTextureRoute(guest_pc, g_nui_d3d_texture_unlock_calls,
+                            g_nui_d3d_texture_unlock_targets,
+                            &unlock_rect_target)) {
+      const uint32_t texture = static_cast<uint32_t>(context->r[3]);
+      if (kernel::xam::IsNuiImageTextureGuestAddress(texture)) {
+        context->lr = guest_pc + sizeof(uint32_t);
+        ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
+            guest_pc + sizeof(uint32_t)));
+        return true;
+      }
+
+      context->lr = guest_pc + sizeof(uint32_t);
+      for (auto* fn :
+           processor()->FindFunctionsWithAddress(unlock_rect_target)) {
+        if (fn && fn->is_guest()) {
+          auto* target_fn = static_cast<cpu::GuestFunction*>(fn);
+          ex->set_resume_pc(
+              target_fn->MapGuestAddressToMachineCode(unlock_rect_target));
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  {
+    const uint32_t image_open =
+        g_nui_image_stream_open_hook.load(std::memory_order_relaxed);
+    if (nui_hook_fault && image_open && guest_pc == image_open) {
+      const uint32_t image_type = static_cast<uint32_t>(context->r[3]);
+      const uint32_t resolution = static_cast<uint32_t>(context->r[4]);
+      const uint32_t frame_flags = static_cast<uint32_t>(context->r[5]);
+      const uint32_t frame_limit = static_cast<uint32_t>(context->r[6]);
+      const uint32_t event_handle = static_cast<uint32_t>(context->r[7]);
+      const uint32_t stream_out = static_cast<uint32_t>(context->r[8]);
+      const bool is_depth_320 = image_type == 0 && resolution == 1;
+      const bool is_color_640 = image_type == 1 && resolution == 2;
+      const bool is_depth_80 = image_type == 7 && resolution == 0;
+      const bool is_depth_color_space =
+          (image_type == 4 || image_type == 5) && resolution == 1;
+      const bool is_emulated_stream =
+          is_depth_320 || is_color_640 || is_depth_80 || is_depth_color_space;
+
+      static std::atomic<uint32_t> open_calls{0};
+      const uint32_t n =
+          open_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 16 || (n & (n - 1)) == 0 || is_emulated_stream) {
+        XELOGW(
+            "NUI image open #{} @ {:08X}: type={} res={} flags={:08X} "
+            "limit={} event={:08X} out={:08X} emulated={}",
+            n, image_open, image_type, resolution, frame_flags, frame_limit,
+            event_handle, stream_out, is_emulated_stream ? 1 : 0);
+      }
+
+      if (is_emulated_stream && stream_out) {
+        if (auto* p = memory->TranslateVirtual<uint8_t*>(stream_out)) {
+          const uint32_t stream_handle =
+              is_color_640
+                  ? kNuiEmulatedColorStreamHandle
+                  : is_depth_80 ? kNuiEmulatedMiniDepthStreamHandle
+                                : is_depth_color_space
+                                      ? kNuiEmulatedDepthColorSpaceStreamHandle
+                                      : kNuiEmulatedDepthStreamHandle;
+          xe::store_and_swap<uint32_t>(p, stream_handle);
+          if (is_color_640) {
+            kernel::xam::SetNuiColorFrameEvent(event_handle);
+          } else {
+            kernel::xam::SetNuiImageFrameEvent(event_handle);
+          }
+          context->r[3] = 0;
+          if (return_to_guest_lr()) {
+            return true;
+          }
+        }
+      }
+
+      context->r[12] = context->lr;
+      ex->set_resume_pc(
+          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
+      return true;
+    }
+  }
+
+  {
+    const uint32_t image_get =
+        g_nui_image_stream_get_next_frame_hook.load(std::memory_order_relaxed);
+    if (nui_hook_fault && image_get && guest_pc == image_get) {
+      const uint32_t stream = static_cast<uint32_t>(context->r[3]);
+      const uint32_t wait_ms = static_cast<uint32_t>(context->r[4]);
+      const uint32_t frame_out = static_cast<uint32_t>(context->r[5]);
+      const bool is_depth_stream = stream == kNuiEmulatedDepthStreamHandle;
+      const bool is_color_stream = stream == kNuiEmulatedColorStreamHandle;
+      const bool is_mini_depth_stream =
+          stream == kNuiEmulatedMiniDepthStreamHandle;
+      const bool is_depth_color_space_stream =
+          stream == kNuiEmulatedDepthColorSpaceStreamHandle;
+
+      if ((is_depth_stream || is_color_stream || is_mini_depth_stream ||
+           is_depth_color_space_stream) &&
+          frame_out) {
+        if (is_color_stream) {
+          kernel::xam::ResetNuiColorFrameEvent();
+        } else {
+          kernel::xam::ResetNuiImageFrameEvent();
+        }
+        uint32_t node = 0;
+        if (is_color_stream) {
+          node = kernel::xam::GetNuiColorImageFrameNodeGuestAddress();
+        } else if (is_mini_depth_stream) {
+          node = kernel::xam::GetNuiMiniDepthImageFrameNodeGuestAddress();
+        } else if (is_depth_color_space_stream) {
+          node = kernel::xam::GetNuiDepthColorSpaceImageFrameNodeGuestAddress(
+              4);
+        } else {
+          node = kernel::xam::GetNuiImageFrameNodeGuestAddress();
+        }
+        if (auto* p = memory->TranslateVirtual<uint8_t*>(frame_out)) {
+          xe::store_and_swap<uint32_t>(p, node);
+          context->r[3] = node ? 0u : kNuiFrameNoData;
+
+          static std::atomic<uint32_t> get_calls{0};
+          const uint32_t n =
+              get_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n <= 16 || (n & (n - 1)) == 0) {
+            XELOGW(
+                "NUI image getter #{} @ {:08X}: stream={:08X} wait={} "
+                "ppFrame={:08X} node={:08X} result={:08X} lr={:08X}",
+                n, image_get, stream, wait_ms, frame_out, node,
+                static_cast<uint32_t>(context->r[3]),
+                static_cast<uint32_t>(context->lr));
+          }
+          if (n == 1) {
+            const uint32_t caller_pc = static_cast<uint32_t>(context->lr);
+            XELOGI(
+                "NUI image getter caller registers: r3={:08X} r4={:08X} "
+                "r5={:08X} r6={:08X} r7={:08X} r8={:08X} r9={:08X} "
+                "r10={:08X} r11={:08X} r12={:08X}",
+                static_cast<uint32_t>(context->r[3]),
+                static_cast<uint32_t>(context->r[4]),
+                static_cast<uint32_t>(context->r[5]),
+                static_cast<uint32_t>(context->r[6]),
+                static_cast<uint32_t>(context->r[7]),
+                static_cast<uint32_t>(context->r[8]),
+                static_cast<uint32_t>(context->r[9]),
+                static_cast<uint32_t>(context->r[10]),
+                static_cast<uint32_t>(context->r[11]),
+                static_cast<uint32_t>(context->r[12]));
+            uint32_t first_direct_call_target = 0;
+            for (uint32_t i = 0; i < 32; ++i) {
+              const uint32_t instruction_address =
+                  caller_pc + i * sizeof(uint32_t);
+              const auto* instruction_ptr =
+                  memory->TranslateVirtual<uint8_t*>(instruction_address);
+              if (!instruction_ptr) {
+                break;
+              }
+              const uint32_t instruction =
+                  xe::load_and_swap<uint32_t>(instruction_ptr);
+              XELOGI("NUI image getter caller code {:08X}: {:08X}",
+                     instruction_address, instruction);
+              if (!first_direct_call_target) {
+                first_direct_call_target =
+                    NuiDirectBranchTarget(instruction_address, instruction);
+              }
+            }
+            if (first_direct_call_target) {
+              XELOGI("NUI image first consumer call target: {:08X}",
+                     first_direct_call_target);
+              for (uint32_t i = 0; i < 96; ++i) {
+                const uint32_t instruction_address =
+                    first_direct_call_target + i * sizeof(uint32_t);
+                const auto* instruction_ptr =
+                    memory->TranslateVirtual<uint8_t*>(instruction_address);
+                if (!instruction_ptr) {
+                  break;
+                }
+                XELOGI("NUI image first consumer code {:08X}: {:08X}",
+                       instruction_address,
+                       xe::load_and_swap<uint32_t>(instruction_ptr));
+              }
+              FindAndPatchNuiD3DTextureRoutes(memory,
+                                              first_direct_call_target);
+            }
+          }
+          if (return_to_guest_lr()) {
+            return true;
+          }
+        }
+      }
+
+      context->r[12] = context->lr;
+      ex->set_resume_pc(
+          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
+      return true;
+    }
+  }
+
+  {
+    const uint32_t image_release =
+        g_nui_image_stream_release_frame_hook.load(std::memory_order_relaxed);
+    if (nui_hook_fault && image_release && guest_pc == image_release) {
+      const uint32_t stream = static_cast<uint32_t>(context->r[3]);
+      const uint32_t frame = static_cast<uint32_t>(context->r[4]);
+      const uint32_t depth_node =
+          kernel::xam::GetNuiImageFrameNodeRawAddress();
+      const uint32_t color_node =
+          kernel::xam::GetNuiColorImageFrameNodeRawAddress();
+      const uint32_t mini_depth_node =
+          kernel::xam::GetNuiMiniDepthImageFrameNodeRawAddress();
+      const uint32_t depth_color_space_node =
+          kernel::xam::GetNuiDepthColorSpaceImageFrameNodeRawAddress();
+      if (frame && (frame == depth_node || frame == color_node ||
+                    frame == mini_depth_node ||
+                    frame == depth_color_space_node)) {
+        static std::atomic<uint32_t> release_calls{0};
+        const uint32_t n =
+            release_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16 || (n & (n - 1)) == 0) {
+          XELOGW(
+              "NUI image release #{} @ {:08X}: stream={:08X} frame={:08X} "
+              "skipped lr={:08X}",
+              n, image_release, stream, frame,
+              static_cast<uint32_t>(context->lr));
+        }
+        if (n == 1) {
+          XELOGI(
+              "NUI image release caller registers: r3={:08X} r4={:08X} "
+              "r5={:08X} r6={:08X} r7={:08X} r8={:08X} r9={:08X} "
+              "r10={:08X} r11={:08X} r12={:08X}",
+              static_cast<uint32_t>(context->r[3]),
+              static_cast<uint32_t>(context->r[4]),
+              static_cast<uint32_t>(context->r[5]),
+              static_cast<uint32_t>(context->r[6]),
+              static_cast<uint32_t>(context->r[7]),
+              static_cast<uint32_t>(context->r[8]),
+              static_cast<uint32_t>(context->r[9]),
+              static_cast<uint32_t>(context->r[10]),
+              static_cast<uint32_t>(context->r[11]),
+              static_cast<uint32_t>(context->r[12]));
+        }
+        context->r[3] = 0;
+        if (return_to_guest_lr()) {
+          return true;
+        }
+      }
+
+      context->r[12] = context->lr;
+      ex->set_resume_pc(
+          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
+      return true;
+    }
+  }
+
+  if (nui_hook_fault) {
+    const auto* instr_ptr = memory->TranslateVirtual<uint8_t*>(guest_pc);
+    const uint32_t instr =
+        instr_ptr ? xe::load_and_swap<uint32_t>(instr_ptr) : 0;
+    const uint32_t op = instr >> 26;
+    const uint32_t rd = (instr >> 21) & 0x1F;
+    const uint32_t ra = (instr >> 16) & 0x1F;
+    const uint32_t rb = (instr >> 11) & 0x1F;
+    bool handled = false;
+    bool is_fpr = false;
+    bool update = false;
+    bool indexed = false;
+    int32_t disp = 0;
+
+    if (instr != kNuiFaultingLoadWord) {
+      switch (op) {
+        case 32:  // lwz
+        case 34:  // lbz
+        case 40:  // lhz
+        case 42:  // lha
+          handled = true;
+          break;
+        case 33:  // lwzu
+        case 35:  // lbzu
+        case 41:  // lhzu
+        case 43:  // lhau
+          handled = true;
+          update = true;
+          break;
+        case 48:  // lfs
+        case 50:  // lfd
+          handled = true;
+          is_fpr = true;
+          break;
+        case 49:  // lfsu
+        case 51:  // lfdu
+          handled = true;
+          is_fpr = true;
+          update = true;
+          break;
+        case 58:  // ld / ldu / lwa
+          handled = true;
+          update = (instr & 0x3) == 1;
+          disp = static_cast<int16_t>(instr & 0xFFFC);
+          break;
+        case 31:
+          indexed = true;
+          switch ((instr >> 1) & 0x3FF) {
+            case 23:   // lwzx
+            case 87:   // lbzx
+            case 279:  // lhzx
+            case 343:  // lhax
+            case 21:   // ldx
+              handled = true;
+              break;
+            case 55:   // lwzux
+            case 119:  // lbzux
+            case 311:  // lhzux
+            case 375:  // lhaux
+            case 53:   // ldux
+              handled = true;
+              update = true;
+              break;
+            case 535:  // lfsx
+            case 599:  // lfdx
+              handled = true;
+              is_fpr = true;
+              break;
+            case 567:  // lfsux
+            case 631:  // lfdux
+              handled = true;
+              is_fpr = true;
+              update = true;
+              break;
+          }
+          break;
+      }
+      if (handled && op != 58 && op != 31) {
+        disp = static_cast<int16_t>(instr & 0xFFFF);
+      }
+    }
+
+    if (handled) {
+      const uint64_t base = (ra == 0) ? 0 : context->r[ra];
+      const uint32_t ea = indexed
+                              ? static_cast<uint32_t>(base + context->r[rb])
+                              : static_cast<uint32_t>(base + disp);
+      if (ea < 0x10000u) {
+        if (is_fpr) {
+          context->f[rd] = 0.0;
+        } else {
+          context->r[rd] = 0;
+        }
+        if (update && ra != 0) {
+          context->r[ra] = ea;
+        }
+        static std::atomic<uint32_t> null_read_count{0};
+        const uint32_t n =
+            null_read_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16 || (n & (n - 1)) == 0) {
+          XELOGW(
+              "Guest null-page read #{} @ {:08X}: instr={:08X} ea={:08X} "
+              "dest={}{} -> 0",
+              n, guest_pc, instr, ea, is_fpr ? "f" : "r", rd);
+        }
+        ex->set_resume_pc(
+            guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
+        return true;
+      }
+    }
+  }
+
+  // Within range. Pause the emulator and eat the exception.
+  Pause();
+
+  // Dump information into the log.
 
   std::string crash_msg;
   crash_msg.append("==== CRASH DUMP ====\n");
@@ -1701,6 +2571,8 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
         cache_root_, title_id_.value(), false,
         [this]() { on_shader_storage_initialization(false); });
   }
+
+  InstallNuiSkeletonInjector(memory());
 
   auto main_thread = kernel_state_->LaunchModule(module);
   if (!main_thread) {
