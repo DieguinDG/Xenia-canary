@@ -14,7 +14,9 @@
 #include "xenia/cpu/processor.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+#include "xenia/kernel/xmutant.h"
 #include "xenia/kernel/xsemaphore.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/kernel/xtimer.h"
 #include "xenia/xbox.h"
 
@@ -799,6 +801,44 @@ dword_result_t NtReleaseSemaphore_entry(dword_t sem_handle,
 DECLARE_XBOXKRNL_EXPORT2(NtReleaseSemaphore, kThreading, kImplemented,
                          kHighFrequency);
 
+// In-memory (Ke-prefixed) mutant dispatcher object, initialized directly in
+// guest memory rather than via a handle. JD2019's statically-linked NUI library
+// uses these for its skeleton-processor synchronization; they were declared in
+// the export table but unimplemented, so the title's KeInitializeMutant was a
+// no-op (left the KMUTANT header zeroed) and a later wait/release on it
+// deadlocked the NUI init thread at boot.
+void KeInitializeMutant_entry(pointer_t<X_KMUTANT> mutant_ptr,
+                              dword_t initial_owner) {
+  mutant_ptr.Zero();
+  mutant_ptr->header.type = 2;  // MutantObject
+  mutant_ptr->header.signal_state = initial_owner ? 0u : 1u;
+
+  auto mutant = XObject::GetNativeObject<XMutant>(kernel_state(), mutant_ptr,
+                                                  2 /* MutantObject */);
+  if (!mutant) {
+    assert_always();
+    return;
+  }
+}
+DECLARE_XBOXKRNL_EXPORT1(KeInitializeMutant, kThreading, kImplemented);
+
+dword_result_t KeReleaseMutant_entry(pointer_t<X_KMUTANT> mutant_ptr,
+                                     dword_t priority_increment, dword_t abandon,
+                                     dword_t wait) {
+  auto mutant = XObject::GetNativeObject<XMutant>(kernel_state(), mutant_ptr,
+                                                  2 /* MutantObject */);
+  if (!mutant) {
+    assert_always();
+    return 1;
+  }
+  X_STATUS result = mutant->ReleaseMutant(priority_increment, abandon != 0,
+                                          wait != 0);
+  // KeReleaseMutant returns the mutant's previous signal state; callers rarely
+  // inspect it. Report "was owned" (0) on a successful release.
+  return result == X_STATUS_SUCCESS ? 0 : 1;
+}
+DECLARE_XBOXKRNL_EXPORT1(KeReleaseMutant, kThreading, kImplemented);
+
 dword_result_t NtCreateMutant_entry(
     lpdword_t handle_out, pointer_t<X_OBJECT_ATTRIBUTES> obj_attributes,
     dword_t initial_owner) {
@@ -950,8 +990,15 @@ uint32_t xeKeWaitForSingleObject(void* object_ptr, uint32_t wait_reason,
   auto object = XObject::GetNativeObject<XObject>(kernel_state(), object_ptr);
 
   if (!object) {
-    // The only kind-of failure code (though this should never happen)
-    assert_always();
+    // Unmodelled native dispatcher object (e.g. an in-memory timer the title
+    // KeInitialized that we don't track). Release builds skip the assert and
+    // return abandoned, so the title's wait completes and it continues; match
+    // that so debug builds don't crash on titles that wait on such objects
+    // (JD2019's NUI init at boot). Throttled to avoid log spam.
+    static std::atomic<int32_t> warn_budget{8};
+    if (warn_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+      XELOGW("KeWaitForSingleObject on unmodelled native object -> abandoned");
+    }
     return X_STATUS_ABANDONED_WAIT_0;
   }
 

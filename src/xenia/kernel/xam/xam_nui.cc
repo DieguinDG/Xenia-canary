@@ -147,6 +147,7 @@ constexpr DWORD kNuiInitializeFlags =
     kNuiInitializeFlagUsesColor |
     kNuiInitializeFlagUsesSkeleton;
 constexpr DWORD kNuiSkeletonTrackingAutomatic = 0;
+constexpr DWORD kNuiSkeletonTrackingFlagTitleSetsTrackedSkeletons = 0x00000002;
 constexpr DWORD kNuiSkeletonPollWaitMs = 40;
 constexpr DWORD kNuiImageStreamFlagSuppressNoFrameData = 0x00010000;
 constexpr DWORD kNuiImageStreamFrameLimit = 2;
@@ -633,6 +634,7 @@ class KinectV1SkeletonRuntime {
       HRESULT(WINAPI*)(HANDLE, const NuiImageFrame*);
   using NuiSkeletonTrackingEnableFn = HRESULT(WINAPI*)(HANDLE, DWORD);
   using NuiSkeletonGetNextFrameFn = HRESULT(WINAPI*)(DWORD, NuiSkeletonFrame*);
+  using NuiSkeletonSetTrackedSkeletonsFn = HRESULT(WINAPI*)(DWORD*);
   using NuiTransformSmoothFn = HRESULT(WINAPI*)(NuiSkeletonFrame*, const void*);
 
   template <typename T>
@@ -665,6 +667,9 @@ class KinectV1SkeletonRuntime {
         LoadProc<NuiSkeletonTrackingEnableFn>("NuiSkeletonTrackingEnable");
     nui_skeleton_get_next_frame_ =
         LoadProc<NuiSkeletonGetNextFrameFn>("NuiSkeletonGetNextFrame");
+    nui_skeleton_set_tracked_skeletons_ =
+        LoadProc<NuiSkeletonSetTrackedSkeletonsFn>(
+            "NuiSkeletonSetTrackedSkeletons");
     nui_transform_smooth_ =
         LoadProc<NuiTransformSmoothFn>("NuiTransformSmooth");
     if (!nui_initialize_ || !nui_shutdown_ || !HasSkeletonFrameReader()) {
@@ -717,9 +722,17 @@ class KinectV1SkeletonRuntime {
       skeleton_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
     const int32_t configured_flags = cvars::xam_nui_skeleton_tracking_flags;
+    // Force TITLE_SETS_TRACKED_SKELETONS so we can explicitly request FULL
+    // skeletal tracking (real joints) of the detected player via
+    // NuiSkeletonSetTrackedSkeletons. In plain automatic mode the SDK was only
+    // delivering POSITION-ONLY skeletons here (center position, no limb joints),
+    // so the hand cursor stayed at (0,0,0) and the title's "raise your hand"
+    // navigation never worked. With this flag set we drive SetTrackedSkeletons
+    // from the poller whenever a position-only skeleton appears.
     const DWORD tracking_flags =
-        configured_flags >= 0 ? static_cast<DWORD>(configured_flags)
-                              : kNuiSkeletonTrackingAutomatic;
+        (configured_flags >= 0 ? static_cast<DWORD>(configured_flags)
+                               : kNuiSkeletonTrackingAutomatic) |
+        kNuiSkeletonTrackingFlagTitleSetsTrackedSkeletons;
     const HRESULT hr =
         sensor_ ? sensor_->NuiSkeletonTrackingEnable(skeleton_event_,
                                                      tracking_flags)
@@ -734,6 +747,37 @@ class KinectV1SkeletonRuntime {
     }
   }
 
+  // Request the SDK FULLY track the given skeleton id (real joints) instead of
+  // leaving it position-only. Only valid in TITLE_SETS_TRACKED_SKELETONS mode
+  // (which EnableSkeletonTracking forces). Re-requested whenever the host
+  // tracking id changes (the v1 sensor churns ids on re-acquire).
+  void SetTrackedSkeletons(uint32_t tracking_id) {
+    if (tracking_id == 0 || tracking_id == kNuiInvalidTrackingId) {
+      return;
+    }
+    if (last_requested_tracked_id_ == tracking_id) {
+      return;
+    }
+    if (!sensor_ && !nui_skeleton_set_tracked_skeletons_) {
+      return;
+    }
+    DWORD ids[2] = {static_cast<DWORD>(tracking_id), 0};
+    const HRESULT hr = sensor_
+                           ? sensor_->NuiSkeletonSetTrackedSkeletons(ids)
+                           : nui_skeleton_set_tracked_skeletons_(ids);
+    if (SUCCEEDED(hr)) {
+      last_requested_tracked_id_ = tracking_id;
+      XELOGI("Kinect v1 SetTrackedSkeletons({}) -> requesting full tracking",
+             tracking_id);
+    } else {
+      static std::atomic_bool logged{false};
+      if (!logged.exchange(true, std::memory_order_relaxed)) {
+        XELOGW("Kinect v1 NuiSkeletonSetTrackedSkeletons({}) failed: {:08X}",
+               tracking_id, static_cast<uint32_t>(hr));
+      }
+    }
+  }
+
   void OpenDepthStream() {
     if (depth_stream_ ||
         ((!sensor_ && !nui_image_stream_open_) || !HasImageFrameReader())) {
@@ -742,7 +786,12 @@ class KinectV1SkeletonRuntime {
     if (!depth_event_) {
       depth_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
-    const DWORD frame_flags = kNuiImageStreamFlagSuppressNoFrameData;
+    // Open the depth+player stream with image-frame flags = 0, matching the
+    // working fork. NUI_IMAGE_STREAM_FLAG_SUPPRESS_NO_FRAME_DATA (0x10000)
+    // changes the depth stream's buffering/timing and was observed to leave the
+    // SDK delivering position-only skeletons with NO player segmentation
+    // (player_pixels=0), so full skeletal tracking never engages.
+    const DWORD frame_flags = 0;
     const HRESULT hr =
         sensor_ ? sensor_->NuiImageStreamOpen(
                       kNuiImageTypeDepthAndPlayerIndex,
@@ -771,7 +820,8 @@ class KinectV1SkeletonRuntime {
     if (!color_event_) {
       color_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
-    const DWORD frame_flags = kNuiImageStreamFlagSuppressNoFrameData;
+    // Image-frame flags = 0, matching the working fork's OpenImageStream.
+    const DWORD frame_flags = 0;
     const HRESULT hr =
         sensor_ ? sensor_->NuiImageStreamOpen(
                       kNuiImageTypeColor, kNuiImageResolution640x480,
@@ -1142,11 +1192,10 @@ class KinectV1SkeletonRuntime {
   }
 
   void SmoothSkeletonFrame(NuiSkeletonFrame* frame) {
-    if (nui_transform_smooth_) {
-      nui_transform_smooth_(frame, nullptr);
-    } else if (sensor_) {
-      sensor_->NuiTransformSmooth(frame, nullptr);
-    }
+    // Deliver raw joints, matching real hardware: NuiSkeletonGetNextFrame returns
+    // the unsmoothed skeleton and the title applies its own NuiTransformSmooth.
+    // Pre-smoothing on the host double-smoothed the data and added latency.
+    (void)frame;
   }
 
   bool PollSkeletonFrameOnce(DWORD wait_ms) {
@@ -1199,6 +1248,18 @@ class KinectV1SkeletonRuntime {
       }
     }
 
+    // Ask the SDK to FULLY track the detected player (real joints). In
+    // TITLE_SETS mode the sensor returns position-only until we name an id; once
+    // requested, subsequent frames carry full skeletal joints -> the hand cursor
+    // works. Request whichever real id we have this frame (it churns on
+    // re-acquire); the local promotion below keeps things moving until the
+    // upgrade lands.
+    if (tracked_count != 0 && best_tracking_id != kNuiInvalidTrackingId) {
+      SetTrackedSkeletons(best_tracking_id);
+    } else if (position_only_tracking_id != kNuiInvalidTrackingId) {
+      SetTrackedSkeletons(position_only_tracking_id);
+    }
+
     if (tracked_count == 0 &&
         position_only_index != std::numeric_limits<uint32_t>::max() &&
         position_only_tracking_id != kNuiInvalidTrackingId) {
@@ -1246,6 +1307,11 @@ class KinectV1SkeletonRuntime {
         std::lock_guard<std::mutex> latest_lock(latest_skeleton_frame_mutex_);
         latest_skeleton_frame_ = guest_frame;
       }
+      // Just Dance 2019: feed the title's statically-linked KinectAdapter_x360
+      // device object directly (presence table + per-slot tracking + joint
+      // positions + refined-hand slots), matching the working fork. Inert for
+      // every other title (the adapter singleton/vtable check below bails).
+      PublishJd2019AdapterSkeleton(guest_frame);
     }
     tracked_skeleton_count_.store(tracked_count, std::memory_order_relaxed);
     best_tracking_id_.store(tracked_count ? kNuiSyntheticTrackingId : 0,
@@ -1281,6 +1347,201 @@ class KinectV1SkeletonRuntime {
     return true;
   }
 
+  // Just Dance 2019 KinectAdapter_x360 direct feed (title-specific gambiarra,
+  // ported verbatim from the working fork). JD2019 statically links its own NUI
+  // stack; on real hardware the system feeds skeletons into the adapter singleton
+  // at guest 0x83013B90 (vtable 0x822BC410). We replicate that: mark the device
+  // present + slot 0 tracked, populate the global per-device NUI table, copy the
+  // tracked skeleton's joints into the device position block, and pre-pivot the
+  // refined-hand slots the adapter's cursor updater reads. Inert unless JD2019's
+  // adapter is actually constructed (the singleton/vtable checks bail otherwise),
+  // so this is safe to call from the universal publish path for every title.
+  static void PublishJd2019AdapterSkeleton(
+      const X_NUI_SKELETON_FRAME& guest_frame) {
+    auto* state = kernel_state();
+    if (!state) {
+      return;
+    }
+    auto* memory = state->memory();
+    if (!memory) {
+      return;
+    }
+    constexpr uint32_t kAdapterSingletonPtr = 0x83013B90u;
+    constexpr uint32_t kAdapterVtable = 0x822BC410u;
+    constexpr uint32_t kDeviceCountOffset = 0x1660u;
+    constexpr uint32_t kPositionBlockOffset = 0x150u;
+    constexpr uint32_t kEngageBlockOffset = 0x2A10u;
+    constexpr uint32_t kStateBlockOffset = 0x290u;
+    constexpr uint32_t kMaxWriteEnd = 0x2B50u;  // past the engagement block
+    (void)kEngageBlockOffset;
+
+    auto read_u32 = [memory](uint32_t address, uint32_t* out) -> bool {
+      auto heap = memory->LookupHeap(address);
+      if (!heap || heap != memory->LookupHeap(address + 3)) {
+        return false;
+      }
+      const auto access = heap->QueryRangeAccess(address, address + 3);
+      if (access != xe::memory::PageAccess::kReadOnly &&
+          access != xe::memory::PageAccess::kReadWrite &&
+          access != xe::memory::PageAccess::kExecuteReadOnly &&
+          access != xe::memory::PageAccess::kExecuteReadWrite) {
+        return false;
+      }
+      *out = xe::load_and_swap<uint32_t>(
+          memory->TranslateVirtual<uint8_t*>(address));
+      return true;
+    };
+
+    // 1) Global per-device NUI table (a fixed static address, present from
+    //    module load). Mark a device connected + tracked at record 1 (record 0
+    //    means "no device" and is skipped by getConnectedCount's 1..9 scan).
+    //    Record stride 768 starting at 0x82FDB450; record 1 is at 0x82FDB750.
+    //    Fields (disasm-verified): +0x265 byte present, +0x268 u32 slot/id,
+    //    +0x270 u32 tracked.
+    constexpr uint32_t kNuiTableBase = 0x82FDB450u;
+    constexpr uint32_t kNuiTableStride = 768u;
+    constexpr uint32_t kNuiTableRecord1 = kNuiTableBase + kNuiTableStride;
+    constexpr uint32_t kNuiTablePresentByte = 0x265u;
+    constexpr uint32_t kNuiTableSlotField = 0x268u;
+    constexpr uint32_t kNuiTableTrackedField = 0x270u;
+    uint32_t before_table_id = 0xFFFFFFFFu;
+    {
+      const uint32_t table_end = kNuiTableRecord1 + kNuiTableTrackedField + 4;
+      auto table_heap = memory->LookupHeap(kNuiTableRecord1);
+      if (table_heap && table_heap == memory->LookupHeap(table_end - 1)) {
+        const auto table_access =
+            table_heap->QueryRangeAccess(kNuiTableRecord1, table_end - 1);
+        if (table_access == xe::memory::PageAccess::kReadWrite ||
+            table_access == xe::memory::PageAccess::kExecuteReadWrite) {
+          uint8_t* rec = memory->TranslateVirtual<uint8_t*>(kNuiTableRecord1);
+          before_table_id =
+              xe::load_and_swap<uint32_t>(rec + kNuiTableSlotField);
+          rec[kNuiTablePresentByte] = 1;
+          xe::store_and_swap<uint32_t>(rec + kNuiTableSlotField, 0u);
+          xe::store_and_swap<uint32_t>(rec + kNuiTableTrackedField, 1u);
+        }
+      }
+    }
+
+    // 2) The heap device object only exists once the adapter is constructed.
+    uint32_t adapter = 0;
+    if (!read_u32(kAdapterSingletonPtr, &adapter) || !adapter) {
+      return;
+    }
+    uint32_t vtable = 0;
+    if (!read_u32(adapter, &vtable) || vtable != kAdapterVtable) {
+      return;  // Not the JD2019 adapter, or not constructed yet.
+    }
+    uint32_t device = 0;
+    if (!read_u32(adapter + 8, &device) || !device) {
+      return;
+    }
+    auto heap = memory->LookupHeap(device);
+    if (!heap || heap != memory->LookupHeap(device + kMaxWriteEnd - 1)) {
+      return;
+    }
+    const auto access =
+        heap->QueryRangeAccess(device, device + kMaxWriteEnd - 1);
+    if (access != xe::memory::PageAccess::kReadWrite &&
+        access != xe::memory::PageAccess::kExecuteReadWrite) {
+      return;
+    }
+    uint8_t* base = memory->TranslateVirtual<uint8_t*>(device);
+
+    // --- Hand-cursor basis diagnosis (read-only). The cursor BASIS (device+0x120
+    // quaternion -> device+0x3190 smoothed) is forced every updater run by the
+    // emulator hook at 0x82D6DB04 (kJd2019AdapterBasisForce) so it can't decay to
+    // a NaN matrix. We only read here for diagnostics.
+    {
+      auto ldf = [&](uint32_t off) {
+        uint32_t u = xe::load_and_swap<uint32_t>(base + off);
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+      };
+      const float qx = ldf(0x120), qy = ldf(0x124), qz = ldf(0x128),
+                  qw = ldf(0x12C);
+      const float qmag = qx * qx + qy * qy + qz * qz + qw * qw;
+      static std::atomic<uint32_t> basis_log{0};
+      const uint32_t bn = basis_log.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (bn <= 6 || bn % 120 == 0) {
+        XELOGI(
+            "JD2019 basis #{}: q=({:.3f},{:.3f},{:.3f},{:.3f}) |q|^2={:.4f} "
+            "smoothed=({:.3f},{:.3f},{:.3f},{:.3f}) handL_cursor=({:.3f},{:.3f},"
+            "{:.3f})",
+            bn, qx, qy, qz, qw, qmag, ldf(0x3190), ldf(0x3194), ldf(0x3198),
+            ldf(0x319C), ldf(0x2A10 + 7 * 0x10), ldf(0x2A10 + 7 * 0x10 + 4),
+            ldf(0x2A10 + 7 * 0x10 + 8));
+      }
+      (void)qmag;
+    }
+
+    // 3) Device present (count) + slot 0 fully tracked (eTrackingState; 2 =
+    //    NUI_SKELETON_TRACKED, read at device+slot*0x1C0+0x130). Written every
+    //    frame so the device-count and tracking-state gates pass from boot.
+    constexpr uint32_t kSlotTrackingStateOffset = 0x130u;
+    const uint32_t before_count =
+        xe::load_and_swap<uint32_t>(base + kDeviceCountOffset);
+    xe::store_and_swap<uint32_t>(base + kDeviceCountOffset, 1u);
+    xe::store_and_swap<uint32_t>(base + kSlotTrackingStateOffset,
+                                 kNuiSkeletonTracked);
+
+    // 4) Joint positions / per-bone states: only when a body is actually tracked.
+    int chosen = -1;
+    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+      if (guest_frame.skeleton_data[i].tracking_state == kNuiSkeletonTracked) {
+        chosen = static_cast<int>(i);
+        break;
+      }
+    }
+    if (chosen >= 0) {
+      const auto& sk = guest_frame.skeleton_data[chosen];
+      for (uint32_t bone = 0; bone < kNuiSkeletonPositionCount; ++bone) {
+        // Guest vectors are already big-endian, same Vector4 layout as the device
+        // blocks, so copy 16 bytes verbatim. ONLY the position block (0x150); the
+        // engine's updater 0x82D6DAE0 owns the engagement block (0x2A10).
+        const uint8_t* src =
+            reinterpret_cast<const uint8_t*>(&sk.skeleton_positions[bone]);
+        uint8_t* pos = base + kPositionBlockOffset + bone * 16;
+        for (int b = 0; b < 16; ++b) {
+          pos[b] = src[b];
+        }
+        xe::store_and_swap<uint32_t>(base + kStateBlockOffset + bone * 4,
+                                     kNuiSkeletonTracked);
+      }
+      // Feed the DEPTH-REFINED hand slots (updater inputs: bone 7 -> device+0x1710,
+      // bone 11 -> device+0x1790). Xenia has no depth refinement, so pre-pivot the
+      // tracked hand joints by (spine - shoulder) and write them so the engine's
+      // OWN cursor transform runs on real data. SPINE = bone 1 (device+0x160),
+      // SHOULDER_LEFT = bone 4, SHOULDER_RIGHT = bone 8.
+      constexpr uint32_t kRefinedHandLeftOffset = 0x1710u;
+      constexpr uint32_t kRefinedHandRightOffset = 0x1790u;
+      auto write_pivoted_hand = [&](uint32_t dst_off, uint32_t hand_bone,
+                                    uint32_t shoulder_bone) {
+        const auto& h = sk.skeleton_positions[hand_bone];
+        const auto& sh = sk.skeleton_positions[shoulder_bone];
+        const auto& sp = sk.skeleton_positions[1];  // SPINE = device+0x160 ref
+        auto* dst = reinterpret_cast<X_NUI_VECTOR4*>(base + dst_off);
+        dst->x = float(h.x) - float(sh.x) + float(sp.x);
+        dst->y = float(h.y) - float(sh.y) + float(sp.y);
+        dst->z = float(h.z) - float(sh.z) + float(sp.z);
+        dst->w = float(h.w);
+      };
+      write_pivoted_hand(kRefinedHandLeftOffset, 7, 4);    // HAND_LEFT / SH_LEFT
+      write_pivoted_hand(kRefinedHandRightOffset, 11, 8);  // HAND_RIGHT / SH_RIGHT
+    }
+
+    static std::atomic<uint32_t> feed_log_count{0};
+    const uint32_t feed_n =
+        feed_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (feed_n == 1 || feed_n % 120 == 0) {
+      XELOGI(
+          "JD2019 feed #{}: device={:08X} count(before)={} "
+          "table.slot(before)={:08X} tracked_body={}",
+          feed_n, device, before_count, before_table_id, chosen);
+    }
+  }
+
   static void WriteGuestVector(X_NUI_VECTOR4& guest_vector,
                                const NuiVector4& host_vector) {
     guest_vector.x = host_vector.x;
@@ -1299,6 +1560,37 @@ class KinectV1SkeletonRuntime {
                      host_frame.floor_clip_plane);
     WriteGuestVector(guest_frame->normal_to_gravity,
                      host_frame.normal_to_gravity);
+
+    // vNormalToGravity is the "up" vector titles feed to NuiTransformMatrixLevel
+    // to level the skeleton against camera tilt (see the XDK's own
+    // AtgNuiCommon::ApplyTiltCorrectionInPlayerSpace). The Windows Kinect v1 SDK
+    // leaves it zero, which makes a tilted-camera pose read wrong even with
+    // perfect joints. Synthesize it from the floor clip plane normal exactly as
+    // the XDK does ("synthesize it from the floor plane if that data is
+    // present"), falling back to straight up.
+    {
+      const float gx = host_frame.normal_to_gravity.x;
+      const float gy = host_frame.normal_to_gravity.y;
+      const float gz = host_frame.normal_to_gravity.z;
+      const bool gravity_zero = std::fabs(gx) < 1e-6f &&
+                                std::fabs(gy) < 1e-6f && std::fabs(gz) < 1e-6f;
+      if (gravity_zero) {
+        const float fx = host_frame.floor_clip_plane.x;
+        const float fy = host_frame.floor_clip_plane.y;
+        const float fz = host_frame.floor_clip_plane.z;
+        const float mag = std::sqrt(fx * fx + fy * fy + fz * fz);
+        if (mag > 1e-6f) {
+          guest_frame->normal_to_gravity.x = fx / mag;
+          guest_frame->normal_to_gravity.y = fy / mag;
+          guest_frame->normal_to_gravity.z = fz / mag;
+        } else {
+          guest_frame->normal_to_gravity.x = 0.0f;
+          guest_frame->normal_to_gravity.y = 1.0f;
+          guest_frame->normal_to_gravity.z = 0.0f;
+        }
+        guest_frame->normal_to_gravity.w = 0.0f;
+      }
+    }
 
     int tracked_slot = -1;
     for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
@@ -1349,7 +1641,13 @@ class KinectV1SkeletonRuntime {
           PublishDepthToGuest();
         }
         const auto elapsed = std::chrono::steady_clock::now() - poll_start;
-        const auto target = std::chrono::milliseconds(kNuiSkeletonPollWaitMs);
+        // Poll at the SDK's native skeleton rate (~30 Hz). Throttling the poller
+        // slower than the sensor delivers drops skeleton frames, which makes the
+        // real tracking flicker (tracked_count 1<->0) and the engagement gate
+        // never latch. The old working fork uses a 16 ms target so the loop never
+        // sleeps past one sensor frame; PollSkeletonFrameOnce already blocks up to
+        // kNuiSkeletonPollWaitMs for the next frame.
+        constexpr auto target = std::chrono::milliseconds(16);
         if (elapsed < target) {
           std::this_thread::sleep_for(target - elapsed);
         }
@@ -1450,6 +1748,8 @@ class KinectV1SkeletonRuntime {
   NuiImageStreamReleaseFrameFn nui_image_stream_release_frame_ = nullptr;
   NuiSkeletonTrackingEnableFn nui_skeleton_tracking_enable_ = nullptr;
   NuiSkeletonGetNextFrameFn nui_skeleton_get_next_frame_ = nullptr;
+  NuiSkeletonSetTrackedSkeletonsFn nui_skeleton_set_tracked_skeletons_ = nullptr;
+  uint32_t last_requested_tracked_id_ = 0;
   NuiTransformSmoothFn nui_transform_smooth_ = nullptr;
   HANDLE skeleton_event_ = nullptr;
   HANDLE depth_event_ = nullptr;
@@ -1509,13 +1809,6 @@ bool IsNuiFakeConnected() {
           X_RETAIL_FLAGS::KinectInitialized);
 }
 
-uint32_t GetSyntheticTrackingId() { return IsNuiFakeConnected() ? 1 : 0; }
-
-uint32_t g_engaged_nui_tracking_id = 0;
-
-constexpr uint32_t kNuiIdentityEnrollSkeletonFlag = 1;
-constexpr uint32_t kNuiIdentityNoEnrollmentIndex = 0xFFFFFFFFu;
-
 bool IsNuiRealReady() {
 #if XE_PLATFORM_WIN32
   return GetKinectV1SkeletonRuntime().IsReady();
@@ -1523,6 +1816,34 @@ bool IsNuiRealReady() {
   return false;
 #endif
 }
+
+// Whether to stand in a single synthetic tracked player. In the default "auto"
+// backend the real sensor is used whenever it tracks a body, but Kinect titles
+// (Just Dance 2019, etc.) gate boot/menu progress on a tracked skeleton and
+// hang on the legal/title screen whenever nobody is in frame. Reporting one
+// stand-in player keeps them moving; the real skeleton takes over the moment a
+// body is tracked. Strict "real"/"sdk"/"kinect" backends require genuine
+// tracking and never synthesize; "fake" forces it via IsNuiFakeConnected().
+bool ShouldSynthesizeNuiPlayer() {
+  if (IsNuiFakeConnected()) {
+    return true;
+  }
+  const std::string backend = GetNuiBackendName();
+  if (backend == "real" || backend == "sdk" || backend == "kinect" ||
+      backend == "kinect_sdk") {
+    return false;
+  }
+  return IsNuiRealReady();
+}
+
+uint32_t GetSyntheticTrackingId() {
+  return ShouldSynthesizeNuiPlayer() ? kNuiSyntheticTrackingId : 0;
+}
+
+uint32_t g_engaged_nui_tracking_id = 0;
+
+constexpr uint32_t kNuiIdentityEnrollSkeletonFlag = 1;
+constexpr uint32_t kNuiIdentityNoEnrollmentIndex = 0xFFFFFFFFu;
 
 uint32_t GetNuiDeviceStatus() {
   return (IsNuiRealReady() || IsNuiFakeConnected()) ? 1 : 0;
@@ -1534,17 +1855,44 @@ uint32_t GetNuiTrackedSkeletonCount() {
 #if XE_PLATFORM_WIN32
   auto& runtime = GetKinectV1SkeletonRuntime();
   if (runtime.IsReady()) {
-    return runtime.TrackedSkeletonCount();
+    const uint32_t tracked = runtime.TrackedSkeletonCount();
+    if (tracked != 0) {
+      return tracked;
+    }
   }
 #endif
-  return IsNuiFakeConnected() ? 1 : 0;
+  return ShouldSynthesizeNuiPlayer() ? 1 : 0;
+}
+
+// Blocks (up to timeout_ms) for the host sensor to deliver a tracked skeleton,
+// then returns the tracked count. Used by the JD2019 scoring-recovery hook in
+// emulator.cc to seed a feedback object only once a real body is present. Falls
+// back to the synthetic player count when synthesis is enabled and no real body
+// arrives. (Adapted to canary's runtime: WaitForTrackedSkeletonFrame +
+// TrackedSkeletonCount, and ShouldSynthesizeNuiPlayer for the synthetic path.)
+uint32_t WaitForNuiTrackedSkeleton(uint32_t timeout_ms) {
+#if XE_PLATFORM_WIN32
+  auto& runtime = GetKinectV1SkeletonRuntime();
+  if (runtime.IsReady()) {
+    runtime.WaitForTrackedSkeletonFrame(timeout_ms);
+    const uint32_t tracked_count = runtime.TrackedSkeletonCount();
+    return tracked_count != 0 || !ShouldSynthesizeNuiPlayer() ? tracked_count
+                                                              : 1;
+  }
+#else
+  (void)timeout_ms;
+#endif
+  return GetNuiTrackedSkeletonCount();
 }
 
 uint32_t GetNuiBestTrackingId() {
 #if XE_PLATFORM_WIN32
   auto& runtime = GetKinectV1SkeletonRuntime();
   if (runtime.IsReady()) {
-    return runtime.BestTrackingId();
+    const uint32_t tracking_id = runtime.BestTrackingId();
+    if (tracking_id != 0) {
+      return tracking_id;
+    }
   }
 #endif
   return GetSyntheticTrackingId();
@@ -1553,11 +1901,11 @@ uint32_t GetNuiBestTrackingId() {
 uint32_t GetNuiBestSkeletonIndex() {
 #if XE_PLATFORM_WIN32
   auto& runtime = GetKinectV1SkeletonRuntime();
-  if (runtime.IsReady()) {
-    return runtime.TrackedSkeletonCount() ? 0 : 0xFFFFFFFFu;
+  if (runtime.IsReady() && runtime.TrackedSkeletonCount() != 0) {
+    return 0;
   }
 #endif
-  return IsNuiFakeConnected() ? 0 : 0xFFFFFFFFu;
+  return ShouldSynthesizeNuiPlayer() ? 0 : 0xFFFFFFFFu;
 }
 
 bool HasNuiIdentityPlayer(uint32_t tracking_id) {
@@ -1623,6 +1971,19 @@ uint32_t GetNuiDepth384GuestAddress() {
   auto& runtime = GetKinectV1SkeletonRuntime();
   if (runtime.IsReady()) {
     return runtime.Depth384GuestAddress();
+  }
+#endif
+  return 0;
+}
+
+// SDK-stride (128x96 / pitch 256) mini depth map for the JD2019 depth-getter
+// hook in emulator.cc. Canary's runtime exposes Mini128DepthGuestAddress();
+// the JD2019 hooks call this under the GetNuiMini128GuestAddress name.
+uint32_t GetNuiMini128GuestAddress() {
+#if XE_PLATFORM_WIN32
+  auto& runtime = GetKinectV1SkeletonRuntime();
+  if (runtime.IsReady()) {
+    return runtime.Mini128DepthGuestAddress();
   }
 #endif
   return 0;
@@ -2172,6 +2533,53 @@ bool WriteNuiSkeletonFrameToGuest(uint32_t frame_ptr, uint32_t wait_ms) {
 #else
   return false;
 #endif
+  // Diagnostic: scoring needs REAL per-joint data. A promoted position-only
+  // skeleton reports tracking_state=TRACKED but carries 0 tracked joints, which
+  // looks identical to a real track in the getter log yet scores nothing. Count
+  // how many of the 20 body joints arrived TRACKED (2) / INFERRED (1) in the
+  // player slot so a gameplay run proves whether real joints reach the title.
+  {
+    constexpr int32_t kJointTracked = 2;
+    constexpr int32_t kJointInferred = 1;
+    const auto& player = frame.skeleton_data[0];
+    uint32_t tracked_joints = 0;
+    uint32_t inferred_joints = 0;
+    for (uint32_t j = 0; j < kNuiSkeletonPositionCount; ++j) {
+      const int32_t st = player.skeleton_position_tracking_state[j];
+      if (st == kJointTracked) {
+        ++tracked_joints;
+      } else if (st == kJointInferred) {
+        ++inferred_joints;
+      }
+    }
+    // Scoring-orientation probe. Beyond joints, a Kinect dance title needs the
+    // frame's floor reference to place/orient the body: vFloorClipPlane (plane
+    // A,B,C,D) and vNormalToGravity. If these arrive ZERO the title cannot
+    // ground/orient the skeleton, so a correct pose still reads wrong. Also log
+    // the player Position (overall body center) + head for sanity.
+    const auto& head = player.skeleton_positions[3];
+    const auto& pos = player.position;
+    const auto& floor = frame.floor_clip_plane;
+    const auto& grav = frame.normal_to_gravity;
+    static std::atomic<uint32_t> inject_log{0};
+    const uint32_t n = inject_log.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || (n & (n - 1)) == 0) {
+      XELOGI(
+          "NUI inject #{}: fn={} state={} tracked={}/{} inf={} "
+          "pos=({:.2f},{:.2f},{:.2f}) head=({:.2f},{:.2f},{:.2f}) "
+          "floor=({:.3f},{:.3f},{:.3f},{:.3f}) grav=({:.3f},{:.3f},{:.3f})",
+          n, static_cast<uint32_t>(frame.frame_number),
+          static_cast<uint32_t>(player.tracking_state), tracked_joints,
+          kNuiSkeletonPositionCount, inferred_joints, static_cast<float>(pos.x),
+          static_cast<float>(pos.y), static_cast<float>(pos.z),
+          static_cast<float>(head.x), static_cast<float>(head.y),
+          static_cast<float>(head.z), static_cast<float>(floor.x),
+          static_cast<float>(floor.y), static_cast<float>(floor.z),
+          static_cast<float>(floor.w), static_cast<float>(grav.x),
+          static_cast<float>(grav.y), static_cast<float>(grav.z));
+    }
+  }
+
   auto* dst = memory->TranslateVirtual<uint8_t*>(frame_ptr);
   if (!dst) {
     return false;
@@ -2325,7 +2733,54 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
     auto* out = kernel_state()->memory()->TranslateVirtual<xe::be<uint32_t>*>(
         request_address);
     if (out) {
-      out[1] = 0;
+      out[1] = 0;  // wrapper HRESULT-ish return (>=0 = OK)
+    }
+    // cmd 0x1003 = the Kinect camera-device passthrough. request_words[0] points
+    // to a _NUICAM_REQUEST whose first dword is the camera OPCODE. The guest's
+    // nuiGfxInit issues a sequence of these; each expects specific output fields
+    // written back (on hardware the kernel camera driver fills them). Writing
+    // nothing made nuiGfxInit bail and the depth/silhouette pipeline never
+    // initialise (the title then loops here forever -> black screen). Emulate the
+    // driver replies. UNIVERSAL: any Kinect title's nuiapi.lib camera init uses
+    // this _NUICAM_REQUEST path.
+    if (request_readable && request_words[0] && IsNuiReady()) {
+      auto* req = kernel_state()->memory()->TranslateVirtual<xe::be<uint32_t>*>(
+          request_words[0]);
+      if (req) {
+        const uint32_t opcode = req[0];
+        switch (opcode) {
+          case 0x00000000:
+            // config-count query (nuiGfxInit's first call): report config 4
+            // (full depth+colour camera) -> nuiGfxInit runs the full init path.
+            req[1] = 4u;
+            break;
+          case 0x00000019:
+            // depth geometry/timing query. req[9] (device+0x450) MUST be non-zero
+            // or nuiGfxInit bails before the depth-resource create; req[13]/[14]
+            // feed depth-buffer sizing. Kinect v1 depth = 320x240.
+            for (int i = 1; i <= 14; ++i) {
+              req[i] = 1u;
+            }
+            req[9] = 320u;
+            req[13] = 320u;
+            req[14] = 240u;
+            break;
+          case 0x0000000D:
+            // firmware-version query: report 5.1 so the guest takes the full-
+            // calibration path.
+            req[1] = 0x05010000u;
+            break;
+          case 0x00000005:
+            // per-poll device/stream STATUS: report connected + ready so the
+            // engine's camera state machine keeps advancing.
+            req[1] = 1u;  // connected
+            req[2] = 1u;  // ready / streams available
+            break;
+          default:
+            // Other opcodes acknowledged as success (out[1]=0 -> wrapper >=0).
+            break;
+        }
+      }
     }
   }
 

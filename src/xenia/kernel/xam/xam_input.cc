@@ -58,8 +58,6 @@ bool IsNuiInputQuery(uint32_t flags) {
   return (flags & kNonNuiDeviceFlags) == 0;
 }
 
-bool IsDefaultAllDevicesQuery(uint32_t flags) { return (flags & 0xFF) == 0; }
-
 uint32_t ResolveNuiUserIndex(uint32_t user_index, uint32_t flags) {
   if ((user_index & XUserIndexAny) == XUserIndexAny ||
       (flags & X_INPUT_FLAG::X_INPUT_FLAG_ANY_USER)) {
@@ -160,7 +158,10 @@ void LogInputRawCall(const char* api, uint32_t r3, uint32_t r4, uint32_t r5,
 bool TryHandleNuiInputCapabilities(uint32_t flags,
                                    pointer_t<X_INPUT_CAPABILITIES> caps,
                                    uint32_t* result) {
-  if (!IsNuiInputQuery(flags) && !IsDefaultAllDevicesQuery(flags)) {
+  // NUI only answers non-gamepad NUI queries. A plain gamepad query (e.g.
+  // flags == 0) must fall through to the real gamepad path, otherwise the
+  // Kinect masquerades as a connected pad on every user slot.
+  if (!IsNonGamepadInputQuery(flags) || !IsNuiInputQuery(flags)) {
     static std::atomic<uint32_t> rejected_log_count{0};
     const uint32_t call =
         rejected_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -188,7 +189,9 @@ bool TryHandleNuiInputCapabilities(uint32_t flags,
 bool TryHandleNuiInputState(uint32_t user_index, uint32_t flags,
                             pointer_t<X_INPUT_STATE> input_state,
                             uint32_t* result) {
-  if (!IsNuiInputQuery(flags) && !IsDefaultAllDevicesQuery(flags)) {
+  // Only handle genuine NUI queries. Plain gamepad polls (flags == 0) fall
+  // through so absent user slots report DEVICE_NOT_CONNECTED as on hardware.
+  if (!IsNonGamepadInputQuery(flags) || !IsNuiInputQuery(flags)) {
     return false;
   }
 
@@ -320,8 +323,7 @@ dword_result_t XamInputGetCapabilitiesEx_entry(
   }
 
   uint32_t nui_result = X_ERROR_DEVICE_NOT_CONNECTED;
-  if (!IsDefaultAllDevicesQuery(flags) &&
-      TryHandleNuiInputCapabilities(flags, caps, &nui_result)) {
+  if (TryHandleNuiInputCapabilities(flags, caps, &nui_result)) {
     LogInputCall("XamInputGetCapabilitiesEx/NUI", user_index, flags,
                  nui_result);
     return nui_result;
@@ -354,12 +356,6 @@ dword_result_t XamInputGetCapabilitiesEx_entry(
   auto lock = input_system->lock();
   const uint32_t result =
       input_system->GetCapabilities(actual_user_index, actual_flags, caps);
-  if (result != X_ERROR_SUCCESS && IsDefaultAllDevicesQuery(flags) &&
-      TryHandleNuiInputCapabilities(flags, caps, &nui_result)) {
-    LogInputCall("XamInputGetCapabilitiesEx/NUI fallback", user_index, flags,
-                 nui_result);
-    return nui_result;
-  }
   LogInputCall("XamInputGetCapabilitiesEx", actual_user_index, actual_flags,
                result);
   return result;
@@ -383,8 +379,7 @@ dword_result_t XamInputGetState_entry(dword_t user_index, dword_t flags,
   }
 
   uint32_t nui_result = X_ERROR_DEVICE_NOT_CONNECTED;
-  if (!IsDefaultAllDevicesQuery(flags) &&
-      TryHandleNuiInputState(user_index, flags, input_state, &nui_result)) {
+  if (TryHandleNuiInputState(user_index, flags, input_state, &nui_result)) {
     LogInputCall("XamInputGetState/NUI", user_index, flags, nui_result);
     return nui_result;
   }
@@ -414,13 +409,6 @@ dword_result_t XamInputGetState_entry(dword_t user_index, dword_t flags,
     result = input_system->GetState(
         actual_user_index, !flags ? X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD : flags,
         input_state);
-  }
-
-  if (result != X_ERROR_SUCCESS && IsDefaultAllDevicesQuery(flags) &&
-      TryHandleNuiInputState(user_index, flags, input_state, &nui_result)) {
-    LogInputCall("XamInputGetState/NUI fallback", user_index, flags,
-                 nui_result);
-    return nui_result;
   }
 
   if (input_state && result == X_ERROR_SUCCESS) {

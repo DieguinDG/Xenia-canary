@@ -20,6 +20,12 @@
 /* Notes:
    - Messages ids that start with 0x00021xxx are UI calls
    - Messages ids that start with 0x00023xxx are used for the user profile
+   - Messages ids that start with 0x0002Axxx are used by the NUI identity /
+   session binding sequence (Dance Central issues 0x2A005-0x2A008 right after
+   XamNuiIdentityGetSessionId / between the 0x2C00C and 0x2C009 identity polls).
+   Leaving them unimplemented (X_E_FAIL) lets the title track + show pose
+   feedback but never establishes a scored player, so the dance score never
+   accumulates. Handled with the same NUI status response as the 0x2C family.
    - Messages ids that start with 0x0002Bxxx are used by the Kinect device
    usually for camera related functions
    - Messages ids that start with 0x0002Cxxx are used by the XamNuiIdentity
@@ -41,7 +47,7 @@ namespace {
 
 bool IsNuiCompatibilityMessage(uint32_t message) {
   const uint32_t family = message & 0xFFFFF000u;
-  return family >= 0x0002B000u && family <= 0x0002E000u;
+  return family >= 0x0002A000u && family <= 0x0002E000u;
 }
 
 X_HRESULT DispatchNuiCompatibilityMessage(uint32_t app_id, uint32_t message,
