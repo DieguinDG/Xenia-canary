@@ -32,11 +32,11 @@ bool IsNuiReady();
 
 namespace {
 
-// NUI system notification IDs. JD2019 (and other Kinect titles) gate boot/menu
-// progress on these arriving once a player is present and bound. NOTE: 0x0008001E
-// is NOT the hardware-status ID - that one is an audio/speaker-config
-// notification. The NUI hardware-status ID is 0x00060019, which fits the NUI
-// notification block (0x0006001A NUIPAUSE, 0x0006001B UIAPPROACH, 0x0006001D
+// NUI system notification IDs. Kinect titles can gate boot/menu progress on
+// these arriving once a player is present and bound. NOTE: 0x0008001E is NOT
+// the hardware-status ID - that one is an audio/speaker-config notification.
+// The NUI hardware-status ID is 0x00060019, which fits the NUI notification
+// block (0x0006001A NUIPAUSE, 0x0006001B UIAPPROACH, 0x0006001D
 // BINDINGCHANGED) and decodes to mask_index=0, version=6.
 constexpr XNotificationID kXnSysNuiUiApproach = XNotificationID(0x0006001B);
 constexpr XNotificationID kXnSysNuiBindingChanged = XNotificationID(0x0006001D);

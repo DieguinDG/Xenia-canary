@@ -541,11 +541,7 @@ DECLARE_XAM_EXPORT1(XamInputGetKeystrokeEx, kInput, kImplemented);
 X_HRESULT_result_t XamUserGetDeviceContext_entry(dword_t user_index,
                                                  dword_t device_type,
                                                  lpdword_t out_ptr) {
-  if (cvars::xam_nui_fake_connected) {
-    XELOGI("KINECT: XamUserGetDeviceContext user={} device_type={:08X} "
-           "out_ptr={:08X}",
-           user_index.value(), device_type.value(), out_ptr.guest_address());
-  }
+  X_HRESULT result = X_E_DEVICE_NOT_CONNECTED;
 
   // Games check the result - usually with some masking.
   // If this function fails they assume zero, so let's fail AND
@@ -554,10 +550,17 @@ X_HRESULT_result_t XamUserGetDeviceContext_entry(dword_t user_index,
   if (kernel_state()->xam_state()->IsUserSignedIn(user_index) ||
       (user_index & XUserIndexAny) == XUserIndexAny) {
     *out_ptr = (uint32_t)user_index;
-    return X_E_SUCCESS;
+    result = X_E_SUCCESS;
   } else {
-    return X_E_DEVICE_NOT_CONNECTED;
+    result = X_E_DEVICE_NOT_CONNECTED;
   }
+  if (cvars::xam_nui_fake_connected) {
+    XELOGI("KINECT: XamUserGetDeviceContext user={} device_type={:08X} "
+           "out_ptr={:08X} out={:08X} result={:08X}",
+           user_index.value(), device_type.value(), out_ptr.guest_address(),
+           out_ptr ? static_cast<uint32_t>(*out_ptr) : 0, result);
+  }
+  return result;
 }
 DECLARE_XAM_EXPORT1(XamUserGetDeviceContext, kInput, kStub);
 

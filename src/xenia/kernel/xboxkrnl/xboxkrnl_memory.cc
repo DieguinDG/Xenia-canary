@@ -828,10 +828,10 @@ DECLARE_XBOXKRNL_EXPORT1(MmIsAddressValid, kMemory, kImplemented);
 // itself and feeds each compressed block here, reusing one context so the LZX
 // window persists across blocks.
 //
-// JD2019's NuiInitialize uses these to decompress the on-disc NUI databases
-// (game:\Database.xmplr -> database.gmsodf, NuiIdentity.bin.be, nuisp<locale>).
-// They were unimplemented (undefined extern), so NuiInitialize bailed before
-// starting the NUI skeleton processor. Backed by Xenia's mspack LZX decoder.
+// Some Kinect titles use these to decompress on-disc NUI databases such as
+// Database.xmplr, NuiIdentity.bin.be, and nuisp<locale>. They were unimplemented
+// (undefined extern), so NuiInitialize bailed before starting the NUI skeleton
+// processor. Backed by Xenia's mspack LZX decoder.
 namespace {
 struct LdiContext {
   void* lzx = nullptr;  // lzx_create_block_decompressor handle.

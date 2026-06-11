@@ -802,11 +802,11 @@ DECLARE_XBOXKRNL_EXPORT2(NtReleaseSemaphore, kThreading, kImplemented,
                          kHighFrequency);
 
 // In-memory (Ke-prefixed) mutant dispatcher object, initialized directly in
-// guest memory rather than via a handle. JD2019's statically-linked NUI library
-// uses these for its skeleton-processor synchronization; they were declared in
-// the export table but unimplemented, so the title's KeInitializeMutant was a
-// no-op (left the KMUTANT header zeroed) and a later wait/release on it
-// deadlocked the NUI init thread at boot.
+// guest memory rather than via a handle. Some statically-linked NUI libraries use
+// these for skeleton-processor synchronization; they were declared in the export
+// table but unimplemented, so KeInitializeMutant was a no-op (left the KMUTANT
+// header zeroed) and a later wait/release on it could deadlock the NUI init
+// thread at boot.
 void KeInitializeMutant_entry(pointer_t<X_KMUTANT> mutant_ptr,
                               dword_t initial_owner) {
   mutant_ptr.Zero();
@@ -993,8 +993,8 @@ uint32_t xeKeWaitForSingleObject(void* object_ptr, uint32_t wait_reason,
     // Unmodelled native dispatcher object (e.g. an in-memory timer the title
     // KeInitialized that we don't track). Release builds skip the assert and
     // return abandoned, so the title's wait completes and it continues; match
-    // that so debug builds don't crash on titles that wait on such objects
-    // (JD2019's NUI init at boot). Throttled to avoid log spam.
+    // that so debug builds don't crash on titles that wait on such objects.
+    // Throttled to avoid log spam.
     static std::atomic<int32_t> warn_budget{8};
     if (warn_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
       XELOGW("KeWaitForSingleObject on unmodelled native object -> abandoned");

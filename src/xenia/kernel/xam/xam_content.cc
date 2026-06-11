@@ -549,11 +549,11 @@ dword_result_t XamContentOpenFile_entry(
     dword_t user_index, lpstring_t root_name, lpstring_t path, dword_t flags,
     lpdword_t disposition_ptr, lpdword_t license_mask_ptr,
     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  // Opens an existing on-disc/content file and maps it to root_name:.
-  // This is what JD2019's NuiInitialize uses to open the NUI databases
-  // (game:\Database.xmplr, NuiIdentity.bin.be, nuisp<locale>). Those files are
-  // STFS content packages (PIRS), and the title then reads the data files that
-  // live *inside* them (e.g. stexemplar:\database.gmsodf,
+  // Opens an existing on-disc/content file and maps it to root_name:. Kinect
+  // titles use this path to open NUI database packages such as Database.xmplr,
+  // NuiIdentity.bin.be, and nuisp<locale>. Those files are STFS content packages
+  // (PIRS), and the title then reads the data files that live *inside* them
+  // (for example stexemplar:\database.gmsodf or
   // nuispeech:\speech\en-us\l1033.ini). So we MOUNT the package as a device
   // under root_name: rather than just symlinking the root to the package file;
   // otherwise the inner reads fail and NuiInitialize bails before starting the

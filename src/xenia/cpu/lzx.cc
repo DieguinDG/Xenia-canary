@@ -155,10 +155,10 @@ int lzx_decompress(const void* lzx_data, size_t lzx_len, void* dest,
 // block with a separate call, never resetting the context between blocks. The
 // blocks are byte aligned in the file, but the LZX *coding* state PERSISTS
 // across them: a single LZX block (block_type + 24-bit block_length, with its
-// huffman trees) routinely spans several fed blocks (observed block_length =
-// 70394 for JD2019's database.gmsodf, ~2.5 of the title's 32KB blocks). So the
-// huffman trees, R0/R1/R2 LRU offsets, the once-per-stream intel-E8 header, the
-// current LZX block's remaining length and the sliding window all carry over.
+// huffman trees) routinely spans several fed blocks (for example, a block can
+// cover ~2.5 of a title's 32KB feed blocks). So the huffman trees, R0/R1/R2 LRU
+// offsets, the once-per-stream intel-E8 header, the current LZX block's remaining
+// length and the sliding window all carry over.
 //
 // We therefore drive one persistent lzxd_stream with reset_interval = 0 and, at
 // each LDIDecompress, only REALIGN the bit reader to the new block's first byte

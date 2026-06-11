@@ -472,8 +472,8 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
         // Release builds already fall through here and return null - the caller
         // (e.g. xeKeWaitForSingleObject) then treats the wait as abandoned and
         // continues. Some titles legitimately KeInitialize/wait on in-memory
-        // timers (e.g. JD2019's NUI init at boot), so don't hard-assert in debug
-        // and crash; log once per type and return null to match release.
+        // timers, so don't hard-assert in debug and crash; log once per type
+        // and return null to match release.
         {
           static std::atomic<uint64_t> logged_types{0};
           const uint64_t bit = (as_type >= 0 && as_type < 64)

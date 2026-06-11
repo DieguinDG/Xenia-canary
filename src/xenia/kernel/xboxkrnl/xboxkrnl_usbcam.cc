@@ -8,7 +8,9 @@
  */
 
 #include "xenia/base/logging.h"
+#include "xenia/base/memory.h"
 #include "xenia/kernel/kernel_flags.h"
+#include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/xbox.h"
@@ -72,10 +74,46 @@ DECLARE_XBOXKRNL_EXPORT1(MicDeviceRequest, kNone, kStub);
 dword_result_t RmcDeviceRequest_entry(unknown_t request, unknown_t input,
                                       unknown_t input_size, unknown_t output,
                                       unknown_t output_size) {
+  // RMC command 0 returns the usable device state to XDK NUI callers. Guest
+  // code treats states 1..3 as partial/transitioning and requires state 5 for
+  // an active RMC/NUI context on the standard device path.
+  constexpr uint32_t kRmcDeviceStateActive = 5;
+  constexpr uint8_t kRmcBatteryLevelFull = 0xFF;
+  const uint32_t request_address = request.value();
+  uint16_t command = 0;
+  uint16_t device_id = 0;
+  uint32_t state = 0;
+  bool wrote = false;
+
+  auto* packet = request_address && kernel_state()
+                     ? kernel_state()->memory()->TranslateVirtual<uint8_t*>(
+                           request_address)
+                     : nullptr;
+  if (packet) {
+    command = xe::load_and_swap<uint16_t>(packet + 0x00);
+    device_id = xe::load_and_swap<uint16_t>(packet + 0x02);
+    switch (command) {
+      case 0:
+        xe::store_and_swap<uint32_t>(packet + 0x04, kRmcDeviceStateActive);
+        state = xe::load_and_swap<uint32_t>(packet + 0x04);
+        wrote = true;
+        break;
+      case 9:
+        xe::store_and_swap<uint32_t>(packet + 0x04, kRmcDeviceStateActive);
+        packet[0x0A] = kRmcBatteryLevelFull;
+        state = xe::load_and_swap<uint32_t>(packet + 0x04);
+        wrote = true;
+        break;
+      default:
+        break;
+    }
+  }
+
   XELOGI("KINECT: RmcDeviceRequest request={:08X} input={:08X} "
-         "input_size={:08X} output={:08X} output_size={:08X}",
+         "input_size={:08X} output={:08X} output_size={:08X} "
+         "packet_cmd={:04X} device={:04X} state={:08X} wrote={}",
          request.value(), input.value(), input_size.value(), output.value(),
-         output_size.value());
+         output_size.value(), command, device_id, state, wrote ? 1 : 0);
   return GetNatalDeviceResult();
 }
 DECLARE_XBOXKRNL_EXPORT1(RmcDeviceRequest, kNone, kStub);

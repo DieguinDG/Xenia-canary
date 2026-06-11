@@ -49,6 +49,11 @@ constexpr uint32_t kNuiSkeletonCount = 6;
 constexpr uint32_t kNuiSkeletonPositionCount = 20;
 constexpr uint32_t kNuiSkeletonPositionOnly = 1;
 constexpr uint32_t kNuiSkeletonTracked = 2;
+constexpr int32_t kNuiSkeletonPositionInferred = 1;
+constexpr int32_t kNuiSkeletonPositionTracked = 2;
+constexpr uint32_t kNuiStatusDisconnected = 0;
+constexpr uint32_t kNuiStatusConnected = 1;
+constexpr uint32_t kNuiBodyStatusTracked = 2;
 constexpr uint32_t kNuiHardwareStatusConnected = 0x00000001;
 constexpr uint32_t kNuiHardwareStatusReady = 0x00000002;
 constexpr uint32_t kNuiHardwareStatusActive = 0x00000008;
@@ -87,6 +92,33 @@ struct X_NUI_SKELETON_FRAME {
 #pragma pack(pop)
 static_assert(sizeof(X_NUI_SKELETON_FRAME) == 2736,
               "NUI skeleton frame size must match XDK");
+
+inline bool IsNuiJointUsable(int32_t state) {
+  return state == kNuiSkeletonPositionTracked ||
+         state == kNuiSkeletonPositionInferred;
+}
+
+template <typename SkeletonData>
+uint32_t CountUsableNuiJoints(const SkeletonData& skeleton) {
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < kNuiSkeletonPositionCount; ++i) {
+    if (IsNuiJointUsable(
+            static_cast<int32_t>(skeleton.skeleton_position_tracking_state[i]))) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+template <typename SkeletonData>
+bool HasUsableNuiSkeletonJoints(const SkeletonData& skeleton) {
+  if (static_cast<uint32_t>(skeleton.tracking_state) != kNuiSkeletonTracked ||
+      static_cast<uint32_t>(skeleton.tracking_id) == kNuiInvalidTrackingId) {
+    return false;
+  }
+
+  return CountUsableNuiJoints(skeleton) >= 8;
+}
 
 constexpr uint32_t kXamNuiFrameNoData = 0x83010001u;
 constexpr uint32_t kNuiD3DDepthWidth = 320;
@@ -149,6 +181,7 @@ constexpr DWORD kNuiInitializeFlags =
 constexpr DWORD kNuiSkeletonTrackingAutomatic = 0;
 constexpr DWORD kNuiSkeletonTrackingFlagTitleSetsTrackedSkeletons = 0x00000002;
 constexpr DWORD kNuiSkeletonPollWaitMs = 40;
+constexpr auto kNuiTrackedSkeletonHoldDuration = std::chrono::seconds(30);
 constexpr DWORD kNuiImageStreamFlagSuppressNoFrameData = 0x00010000;
 constexpr DWORD kNuiImageStreamFrameLimit = 2;
 constexpr int kNuiImageTypeDepthAndPlayerIndex = 0;
@@ -435,6 +468,25 @@ class KinectV1SkeletonRuntime {
   }
 
   void SetSkeletonFrameEventHandle(uint32_t event_handle) {
+    if (event_handle) {
+      auto event =
+          kernel_state()
+              ? kernel_state()->object_table()->LookupObject<XEvent>(
+                    event_handle)
+              : nullptr;
+      if (!event) {
+        static std::atomic<uint32_t> rejected_event_count{0};
+        const uint32_t n =
+            rejected_event_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+          XELOGW(
+              "Kinect v1 rejected non-event skeleton frame handle #{}: "
+              "{:08X}",
+              n, event_handle);
+        }
+        return;
+      }
+    }
     const uint32_t previous =
         skeleton_frame_event_handle_.exchange(event_handle,
                                               std::memory_order_relaxed);
@@ -1241,6 +1293,24 @@ class KinectV1SkeletonRuntime {
       if (skeleton.tracking_state != kNuiSkeletonTracked) {
         continue;
       }
+      if (!HasUsableNuiSkeletonJoints(skeleton)) {
+        if (skeleton.tracking_id != kNuiInvalidTrackingId &&
+            position_only_tracking_id == kNuiInvalidTrackingId) {
+          position_only_index = i;
+          position_only_tracking_id = skeleton.tracking_id;
+        }
+        static std::atomic<uint32_t> unusable_tracked_log_count{0};
+        const uint32_t n = unusable_tracked_log_count.fetch_add(
+                               1, std::memory_order_relaxed) +
+                           1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+          XELOGI(
+              "Kinect v1 ignoring tracked skeleton without usable joints #{}: "
+              "index={} id={} usable_joints={}",
+              n, i, skeleton.tracking_id, CountUsableNuiJoints(skeleton));
+        }
+        continue;
+      }
       ++tracked_count;
       if (best_tracking_id == kNuiInvalidTrackingId) {
         best_tracking_id = skeleton.tracking_id;
@@ -1251,9 +1321,7 @@ class KinectV1SkeletonRuntime {
     // Ask the SDK to FULLY track the detected player (real joints). In
     // TITLE_SETS mode the sensor returns position-only until we name an id; once
     // requested, subsequent frames carry full skeletal joints -> the hand cursor
-    // works. Request whichever real id we have this frame (it churns on
-    // re-acquire); the local promotion below keeps things moving until the
-    // upgrade lands.
+    // works. Position-only is presence only; never publish it as TRACKED.
     if (tracked_count != 0 && best_tracking_id != kNuiInvalidTrackingId) {
       SetTrackedSkeletons(best_tracking_id);
     } else if (position_only_tracking_id != kNuiInvalidTrackingId) {
@@ -1263,21 +1331,14 @@ class KinectV1SkeletonRuntime {
     if (tracked_count == 0 &&
         position_only_index != std::numeric_limits<uint32_t>::max() &&
         position_only_tracking_id != kNuiInvalidTrackingId) {
-      auto& skeleton = frame.skeleton_data[position_only_index];
-      skeleton.tracking_state = kNuiSkeletonTracked;
-      skeleton.enrollment_index = 0;
-      skeleton.user_index = 0;
-      skeleton.quality_flags = 0;
-      tracked_count = 1;
-      best_tracking_id = position_only_tracking_id;
-      best_skeleton_index = position_only_index;
-
-      static std::atomic<uint32_t> promote_log_count{0};
+      static std::atomic<uint32_t> wait_full_tracking_log_count{0};
       const uint32_t n =
-          promote_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+          wait_full_tracking_log_count.fetch_add(1, std::memory_order_relaxed) +
+          1;
       if (n <= 16 || (n & (n - 1)) == 0) {
-        XELOGI("Kinect v1 promoting position-only skeleton #{}: index={} id={}",
-               n, position_only_index, position_only_tracking_id);
+        XELOGI(
+            "Kinect v1 waiting for full skeleton joints #{}: index={} id={}",
+            n, position_only_index, position_only_tracking_id);
       }
     }
 
@@ -1286,7 +1347,8 @@ class KinectV1SkeletonRuntime {
       last_tracked_skeleton_time_ = now;
     } else if (last_tracked_skeleton_time_ !=
                    std::chrono::steady_clock::time_point{} &&
-               now - last_tracked_skeleton_time_ <= std::chrono::seconds(6)) {
+               now - last_tracked_skeleton_time_ <=
+                   kNuiTrackedSkeletonHoldDuration) {
       tracked_count = tracked_skeleton_count_.load(std::memory_order_relaxed);
       best_tracking_id = best_tracking_id_.load(std::memory_order_relaxed);
       const uint32_t previous_player_index =
@@ -1307,11 +1369,6 @@ class KinectV1SkeletonRuntime {
         std::lock_guard<std::mutex> latest_lock(latest_skeleton_frame_mutex_);
         latest_skeleton_frame_ = guest_frame;
       }
-      // Just Dance 2019: feed the title's statically-linked KinectAdapter_x360
-      // device object directly (presence table + per-slot tracking + joint
-      // positions + refined-hand slots), matching the working fork. Inert for
-      // every other title (the adapter singleton/vtable check below bails).
-      PublishJd2019AdapterSkeleton(guest_frame);
     }
     tracked_skeleton_count_.store(tracked_count, std::memory_order_relaxed);
     best_tracking_id_.store(tracked_count ? kNuiSyntheticTrackingId : 0,
@@ -1345,201 +1402,6 @@ class KinectV1SkeletonRuntime {
     }
     SignalSkeletonFrameEvent();
     return true;
-  }
-
-  // Just Dance 2019 KinectAdapter_x360 direct feed (title-specific gambiarra,
-  // ported verbatim from the working fork). JD2019 statically links its own NUI
-  // stack; on real hardware the system feeds skeletons into the adapter singleton
-  // at guest 0x83013B90 (vtable 0x822BC410). We replicate that: mark the device
-  // present + slot 0 tracked, populate the global per-device NUI table, copy the
-  // tracked skeleton's joints into the device position block, and pre-pivot the
-  // refined-hand slots the adapter's cursor updater reads. Inert unless JD2019's
-  // adapter is actually constructed (the singleton/vtable checks bail otherwise),
-  // so this is safe to call from the universal publish path for every title.
-  static void PublishJd2019AdapterSkeleton(
-      const X_NUI_SKELETON_FRAME& guest_frame) {
-    auto* state = kernel_state();
-    if (!state) {
-      return;
-    }
-    auto* memory = state->memory();
-    if (!memory) {
-      return;
-    }
-    constexpr uint32_t kAdapterSingletonPtr = 0x83013B90u;
-    constexpr uint32_t kAdapterVtable = 0x822BC410u;
-    constexpr uint32_t kDeviceCountOffset = 0x1660u;
-    constexpr uint32_t kPositionBlockOffset = 0x150u;
-    constexpr uint32_t kEngageBlockOffset = 0x2A10u;
-    constexpr uint32_t kStateBlockOffset = 0x290u;
-    constexpr uint32_t kMaxWriteEnd = 0x2B50u;  // past the engagement block
-    (void)kEngageBlockOffset;
-
-    auto read_u32 = [memory](uint32_t address, uint32_t* out) -> bool {
-      auto heap = memory->LookupHeap(address);
-      if (!heap || heap != memory->LookupHeap(address + 3)) {
-        return false;
-      }
-      const auto access = heap->QueryRangeAccess(address, address + 3);
-      if (access != xe::memory::PageAccess::kReadOnly &&
-          access != xe::memory::PageAccess::kReadWrite &&
-          access != xe::memory::PageAccess::kExecuteReadOnly &&
-          access != xe::memory::PageAccess::kExecuteReadWrite) {
-        return false;
-      }
-      *out = xe::load_and_swap<uint32_t>(
-          memory->TranslateVirtual<uint8_t*>(address));
-      return true;
-    };
-
-    // 1) Global per-device NUI table (a fixed static address, present from
-    //    module load). Mark a device connected + tracked at record 1 (record 0
-    //    means "no device" and is skipped by getConnectedCount's 1..9 scan).
-    //    Record stride 768 starting at 0x82FDB450; record 1 is at 0x82FDB750.
-    //    Fields (disasm-verified): +0x265 byte present, +0x268 u32 slot/id,
-    //    +0x270 u32 tracked.
-    constexpr uint32_t kNuiTableBase = 0x82FDB450u;
-    constexpr uint32_t kNuiTableStride = 768u;
-    constexpr uint32_t kNuiTableRecord1 = kNuiTableBase + kNuiTableStride;
-    constexpr uint32_t kNuiTablePresentByte = 0x265u;
-    constexpr uint32_t kNuiTableSlotField = 0x268u;
-    constexpr uint32_t kNuiTableTrackedField = 0x270u;
-    uint32_t before_table_id = 0xFFFFFFFFu;
-    {
-      const uint32_t table_end = kNuiTableRecord1 + kNuiTableTrackedField + 4;
-      auto table_heap = memory->LookupHeap(kNuiTableRecord1);
-      if (table_heap && table_heap == memory->LookupHeap(table_end - 1)) {
-        const auto table_access =
-            table_heap->QueryRangeAccess(kNuiTableRecord1, table_end - 1);
-        if (table_access == xe::memory::PageAccess::kReadWrite ||
-            table_access == xe::memory::PageAccess::kExecuteReadWrite) {
-          uint8_t* rec = memory->TranslateVirtual<uint8_t*>(kNuiTableRecord1);
-          before_table_id =
-              xe::load_and_swap<uint32_t>(rec + kNuiTableSlotField);
-          rec[kNuiTablePresentByte] = 1;
-          xe::store_and_swap<uint32_t>(rec + kNuiTableSlotField, 0u);
-          xe::store_and_swap<uint32_t>(rec + kNuiTableTrackedField, 1u);
-        }
-      }
-    }
-
-    // 2) The heap device object only exists once the adapter is constructed.
-    uint32_t adapter = 0;
-    if (!read_u32(kAdapterSingletonPtr, &adapter) || !adapter) {
-      return;
-    }
-    uint32_t vtable = 0;
-    if (!read_u32(adapter, &vtable) || vtable != kAdapterVtable) {
-      return;  // Not the JD2019 adapter, or not constructed yet.
-    }
-    uint32_t device = 0;
-    if (!read_u32(adapter + 8, &device) || !device) {
-      return;
-    }
-    auto heap = memory->LookupHeap(device);
-    if (!heap || heap != memory->LookupHeap(device + kMaxWriteEnd - 1)) {
-      return;
-    }
-    const auto access =
-        heap->QueryRangeAccess(device, device + kMaxWriteEnd - 1);
-    if (access != xe::memory::PageAccess::kReadWrite &&
-        access != xe::memory::PageAccess::kExecuteReadWrite) {
-      return;
-    }
-    uint8_t* base = memory->TranslateVirtual<uint8_t*>(device);
-
-    // --- Hand-cursor basis diagnosis (read-only). The cursor BASIS (device+0x120
-    // quaternion -> device+0x3190 smoothed) is forced every updater run by the
-    // emulator hook at 0x82D6DB04 (kJd2019AdapterBasisForce) so it can't decay to
-    // a NaN matrix. We only read here for diagnostics.
-    {
-      auto ldf = [&](uint32_t off) {
-        uint32_t u = xe::load_and_swap<uint32_t>(base + off);
-        float f;
-        std::memcpy(&f, &u, sizeof(f));
-        return f;
-      };
-      const float qx = ldf(0x120), qy = ldf(0x124), qz = ldf(0x128),
-                  qw = ldf(0x12C);
-      const float qmag = qx * qx + qy * qy + qz * qz + qw * qw;
-      static std::atomic<uint32_t> basis_log{0};
-      const uint32_t bn = basis_log.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (bn <= 6 || bn % 120 == 0) {
-        XELOGI(
-            "JD2019 basis #{}: q=({:.3f},{:.3f},{:.3f},{:.3f}) |q|^2={:.4f} "
-            "smoothed=({:.3f},{:.3f},{:.3f},{:.3f}) handL_cursor=({:.3f},{:.3f},"
-            "{:.3f})",
-            bn, qx, qy, qz, qw, qmag, ldf(0x3190), ldf(0x3194), ldf(0x3198),
-            ldf(0x319C), ldf(0x2A10 + 7 * 0x10), ldf(0x2A10 + 7 * 0x10 + 4),
-            ldf(0x2A10 + 7 * 0x10 + 8));
-      }
-      (void)qmag;
-    }
-
-    // 3) Device present (count) + slot 0 fully tracked (eTrackingState; 2 =
-    //    NUI_SKELETON_TRACKED, read at device+slot*0x1C0+0x130). Written every
-    //    frame so the device-count and tracking-state gates pass from boot.
-    constexpr uint32_t kSlotTrackingStateOffset = 0x130u;
-    const uint32_t before_count =
-        xe::load_and_swap<uint32_t>(base + kDeviceCountOffset);
-    xe::store_and_swap<uint32_t>(base + kDeviceCountOffset, 1u);
-    xe::store_and_swap<uint32_t>(base + kSlotTrackingStateOffset,
-                                 kNuiSkeletonTracked);
-
-    // 4) Joint positions / per-bone states: only when a body is actually tracked.
-    int chosen = -1;
-    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-      if (guest_frame.skeleton_data[i].tracking_state == kNuiSkeletonTracked) {
-        chosen = static_cast<int>(i);
-        break;
-      }
-    }
-    if (chosen >= 0) {
-      const auto& sk = guest_frame.skeleton_data[chosen];
-      for (uint32_t bone = 0; bone < kNuiSkeletonPositionCount; ++bone) {
-        // Guest vectors are already big-endian, same Vector4 layout as the device
-        // blocks, so copy 16 bytes verbatim. ONLY the position block (0x150); the
-        // engine's updater 0x82D6DAE0 owns the engagement block (0x2A10).
-        const uint8_t* src =
-            reinterpret_cast<const uint8_t*>(&sk.skeleton_positions[bone]);
-        uint8_t* pos = base + kPositionBlockOffset + bone * 16;
-        for (int b = 0; b < 16; ++b) {
-          pos[b] = src[b];
-        }
-        xe::store_and_swap<uint32_t>(base + kStateBlockOffset + bone * 4,
-                                     kNuiSkeletonTracked);
-      }
-      // Feed the DEPTH-REFINED hand slots (updater inputs: bone 7 -> device+0x1710,
-      // bone 11 -> device+0x1790). Xenia has no depth refinement, so pre-pivot the
-      // tracked hand joints by (spine - shoulder) and write them so the engine's
-      // OWN cursor transform runs on real data. SPINE = bone 1 (device+0x160),
-      // SHOULDER_LEFT = bone 4, SHOULDER_RIGHT = bone 8.
-      constexpr uint32_t kRefinedHandLeftOffset = 0x1710u;
-      constexpr uint32_t kRefinedHandRightOffset = 0x1790u;
-      auto write_pivoted_hand = [&](uint32_t dst_off, uint32_t hand_bone,
-                                    uint32_t shoulder_bone) {
-        const auto& h = sk.skeleton_positions[hand_bone];
-        const auto& sh = sk.skeleton_positions[shoulder_bone];
-        const auto& sp = sk.skeleton_positions[1];  // SPINE = device+0x160 ref
-        auto* dst = reinterpret_cast<X_NUI_VECTOR4*>(base + dst_off);
-        dst->x = float(h.x) - float(sh.x) + float(sp.x);
-        dst->y = float(h.y) - float(sh.y) + float(sp.y);
-        dst->z = float(h.z) - float(sh.z) + float(sp.z);
-        dst->w = float(h.w);
-      };
-      write_pivoted_hand(kRefinedHandLeftOffset, 7, 4);    // HAND_LEFT / SH_LEFT
-      write_pivoted_hand(kRefinedHandRightOffset, 11, 8);  // HAND_RIGHT / SH_RIGHT
-    }
-
-    static std::atomic<uint32_t> feed_log_count{0};
-    const uint32_t feed_n =
-        feed_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (feed_n == 1 || feed_n % 120 == 0) {
-      XELOGI(
-          "JD2019 feed #{}: device={:08X} count(before)={} "
-          "table.slot(before)={:08X} tracked_body={}",
-          feed_n, device, before_count, before_table_id, chosen);
-    }
   }
 
   static void WriteGuestVector(X_NUI_VECTOR4& guest_vector,
@@ -1608,8 +1470,7 @@ class KinectV1SkeletonRuntime {
             host_skeleton.skeleton_position_tracking_state[j];
       }
       guest_skeleton.quality_flags = host_skeleton.quality_flags;
-      if (host_skeleton.tracking_state == kNuiSkeletonTracked &&
-          tracked_slot < 0) {
+      if (HasUsableNuiSkeletonJoints(host_skeleton) && tracked_slot < 0) {
         tracked_slot = static_cast<int>(i);
       }
     }
@@ -1817,35 +1678,43 @@ bool IsNuiRealReady() {
 #endif
 }
 
-// Whether to stand in a single synthetic tracked player. In the default "auto"
-// backend the real sensor is used whenever it tracks a body, but Kinect titles
-// (Just Dance 2019, etc.) gate boot/menu progress on a tracked skeleton and
-// hang on the legal/title screen whenever nobody is in frame. Reporting one
-// stand-in player keeps them moving; the real skeleton takes over the moment a
-// body is tracked. Strict "real"/"sdk"/"kinect" backends require genuine
-// tracking and never synthesize; "fake" forces it via IsNuiFakeConnected().
-bool ShouldSynthesizeNuiPlayer() {
-  if (IsNuiFakeConnected()) {
-    return true;
-  }
-  const std::string backend = GetNuiBackendName();
-  if (backend == "real" || backend == "sdk" || backend == "kinect" ||
-      backend == "kinect_sdk") {
-    return false;
-  }
-  return IsNuiRealReady();
-}
-
-uint32_t GetSyntheticTrackingId() {
-  return ShouldSynthesizeNuiPlayer() ? kNuiSyntheticTrackingId : 0;
-}
-
 uint32_t g_engaged_nui_tracking_id = 0;
+std::atomic_bool g_nui_force_device_off{false};
+std::atomic_bool g_nui_automation_enabled{false};
+std::atomic_bool g_natal_playback_enabled{false};
 
+constexpr uint32_t kNuiIdentityMessageFrameProcessed = 0;
+constexpr uint32_t kNuiIdentityMessageComplete = 1;
+constexpr uint32_t kNuiIdentityOperationIdentify = 1;
+constexpr uint32_t kNuiIdentityOperationEnroll = 2;
 constexpr uint32_t kNuiIdentityEnrollSkeletonFlag = 1;
 constexpr uint32_t kNuiIdentityNoEnrollmentIndex = 0xFFFFFFFFu;
+constexpr uint32_t kNuiIdentityPending = 0x8000000Au;
+constexpr uint32_t kNuiUserIndexNone = 0xFFu;
+constexpr uint32_t kNuiOutNoUser = 0xFEu;
+
+struct NuiIdentityCompatMessage {
+  uint32_t message_id;
+  uint32_t operation_id;
+  uint32_t tracking_id;
+  uint32_t frame_number;
+  uint32_t result;
+  uint32_t enrollment_index;
+  uint32_t user_index;
+  uint32_t profile_matched;
+  uint32_t quality_flags;
+};
+
+std::mutex g_nui_identity_message_mutex;
+NuiIdentityCompatMessage g_pending_nui_identity_message = {};
+bool g_pending_nui_identity_message_available = false;
+std::atomic<uint32_t> g_last_queued_nui_identity_tracking_id{0};
+std::atomic_bool g_nui_identity_poll_fallback_message_queued{false};
 
 uint32_t GetNuiDeviceStatus() {
+  if (g_nui_force_device_off.load(std::memory_order_relaxed)) {
+    return 0;
+  }
   return (IsNuiRealReady() || IsNuiFakeConnected()) ? 1 : 0;
 }
 
@@ -1855,29 +1724,20 @@ uint32_t GetNuiTrackedSkeletonCount() {
 #if XE_PLATFORM_WIN32
   auto& runtime = GetKinectV1SkeletonRuntime();
   if (runtime.IsReady()) {
-    const uint32_t tracked = runtime.TrackedSkeletonCount();
-    if (tracked != 0) {
-      return tracked;
-    }
+    return runtime.TrackedSkeletonCount();
   }
 #endif
-  return ShouldSynthesizeNuiPlayer() ? 1 : 0;
+  return IsNuiFakeConnected() ? 1 : 0;
 }
 
 // Blocks (up to timeout_ms) for the host sensor to deliver a tracked skeleton,
-// then returns the tracked count. Used by the JD2019 scoring-recovery hook in
-// emulator.cc to seed a feedback object only once a real body is present. Falls
-// back to the synthetic player count when synthesis is enabled and no real body
-// arrives. (Adapted to canary's runtime: WaitForTrackedSkeletonFrame +
-// TrackedSkeletonCount, and ShouldSynthesizeNuiPlayer for the synthetic path.)
+// then returns the tracked count.
 uint32_t WaitForNuiTrackedSkeleton(uint32_t timeout_ms) {
 #if XE_PLATFORM_WIN32
   auto& runtime = GetKinectV1SkeletonRuntime();
   if (runtime.IsReady()) {
     runtime.WaitForTrackedSkeletonFrame(timeout_ms);
-    const uint32_t tracked_count = runtime.TrackedSkeletonCount();
-    return tracked_count != 0 || !ShouldSynthesizeNuiPlayer() ? tracked_count
-                                                              : 1;
+    return runtime.TrackedSkeletonCount();
   }
 #else
   (void)timeout_ms;
@@ -1895,7 +1755,7 @@ uint32_t GetNuiBestTrackingId() {
     }
   }
 #endif
-  return GetSyntheticTrackingId();
+  return IsNuiFakeConnected() ? kNuiSyntheticTrackingId : 0;
 }
 
 uint32_t GetNuiBestSkeletonIndex() {
@@ -1905,7 +1765,7 @@ uint32_t GetNuiBestSkeletonIndex() {
     return 0;
   }
 #endif
-  return ShouldSynthesizeNuiPlayer() ? 0 : 0xFFFFFFFFu;
+  return IsNuiFakeConnected() ? 0 : 0xFFFFFFFFu;
 }
 
 bool HasNuiIdentityPlayer(uint32_t tracking_id) {
@@ -1918,7 +1778,7 @@ uint32_t GetNuiIdentityEnrollmentIndex(uint32_t tracking_id) {
 }
 
 uint32_t GetNuiIdentityUserIndex(uint32_t tracking_id) {
-  return HasNuiIdentityPlayer(tracking_id) ? 0 : 0xFFu;
+  return HasNuiIdentityPlayer(tracking_id) ? 0 : kNuiUserIndexNone;
 }
 
 uint32_t GetNuiIdentityEnrollmentFlags(uint32_t tracking_id) {
@@ -1934,6 +1794,64 @@ uint32_t GetNuiSkeletonFrameNumber() {
 #endif
   static uint32_t frame_number = 1;
   return IsNuiReady() ? frame_number++ : 0;
+}
+
+uint32_t ResolveNuiIdentityTrackingId(uint32_t requested_tracking_id) {
+  if (requested_tracking_id != kNuiInvalidTrackingId &&
+      requested_tracking_id != kNuiIdentityNoEnrollmentIndex) {
+    return requested_tracking_id;
+  }
+  return GetNuiBestTrackingId();
+}
+
+void QueueNuiIdentityCompleteMessage(
+    uint32_t requested_tracking_id, const char* reason, bool force = false,
+    uint32_t operation_id = kNuiIdentityOperationIdentify) {
+  const uint32_t tracking_id =
+      ResolveNuiIdentityTrackingId(requested_tracking_id);
+  if (!HasNuiIdentityPlayer(tracking_id)) {
+    return;
+  }
+
+  const uint32_t previous_tracking_id =
+      g_last_queued_nui_identity_tracking_id.load(std::memory_order_relaxed);
+  if (!force && previous_tracking_id == tracking_id) {
+    return;
+  }
+
+  NuiIdentityCompatMessage message = {};
+  message.message_id = kNuiIdentityMessageComplete;
+  message.operation_id = operation_id;
+  message.tracking_id = tracking_id;
+  message.frame_number = GetNuiSkeletonFrameNumber();
+  message.result = X_E_SUCCESS;
+  message.enrollment_index = GetNuiIdentityEnrollmentIndex(tracking_id);
+  message.user_index = GetNuiIdentityUserIndex(tracking_id);
+  message.profile_matched = 1;
+
+  {
+    std::lock_guard<std::mutex> lock(g_nui_identity_message_mutex);
+    g_pending_nui_identity_message = message;
+    g_pending_nui_identity_message_available = true;
+  }
+  g_last_queued_nui_identity_tracking_id.store(tracking_id,
+                                               std::memory_order_relaxed);
+  XELOGI("KINECT: NUI identity complete queued reason={} tracking_id={:08X} "
+         "operation={} enrollment={:08X} user={:08X} frame={}",
+         reason ? reason : "", message.tracking_id, message.operation_id,
+         message.enrollment_index, message.user_index, message.frame_number);
+}
+
+bool PopNuiIdentityMessage(NuiIdentityCompatMessage* message) {
+  std::lock_guard<std::mutex> lock(g_nui_identity_message_mutex);
+  if (!g_pending_nui_identity_message_available) {
+    return false;
+  }
+  if (message) {
+    *message = g_pending_nui_identity_message;
+  }
+  g_pending_nui_identity_message_available = false;
+  return true;
 }
 
 int64_t GetNuiDepthTimestamp() {
@@ -1976,9 +1894,8 @@ uint32_t GetNuiDepth384GuestAddress() {
   return 0;
 }
 
-// SDK-stride (128x96 / pitch 256) mini depth map for the JD2019 depth-getter
-// hook in emulator.cc. Canary's runtime exposes Mini128DepthGuestAddress();
-// the JD2019 hooks call this under the GetNuiMini128GuestAddress name.
+// SDK-stride (128x96 / pitch 256) mini depth map for titles that request the
+// 80x60 depth stream through the NUI image APIs.
 uint32_t GetNuiMini128GuestAddress() {
 #if XE_PLATFORM_WIN32
   auto& runtime = GetKinectV1SkeletonRuntime();
@@ -2578,6 +2495,19 @@ bool WriteNuiSkeletonFrameToGuest(uint32_t frame_ptr, uint32_t wait_ms) {
           static_cast<float>(floor.w), static_cast<float>(grav.x),
           static_cast<float>(grav.y), static_cast<float>(grav.z));
     }
+    if (!HasUsableNuiSkeletonJoints(player)) {
+      static std::atomic<uint32_t> suppress_log_count{0};
+      const uint32_t s =
+          suppress_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (s <= 8 || (s & (s - 1)) == 0) {
+        XELOGI(
+            "NUI inject suppressed #{}: state={} tracked={}/{} inf={} "
+            "waiting for full skeleton joints",
+            s, static_cast<uint32_t>(player.tracking_state), tracked_joints,
+            kNuiSkeletonPositionCount, inferred_joints);
+      }
+      return false;
+    }
   }
 
   auto* dst = memory->TranslateVirtual<uint8_t*>(frame_ptr);
@@ -2595,14 +2525,45 @@ bool WriteNuiSkeletonFrameToGuest(uint32_t frame_ptr) {
 uint32_t GetEngagedNuiTrackingId() {
   if (!IsNuiReady()) {
     g_engaged_nui_tracking_id = 0;
-  } else if (!g_engaged_nui_tracking_id) {
-    g_engaged_nui_tracking_id = GetNuiBestTrackingId();
+    return 0;
+  }
+
+  const uint32_t active_tracking_id = GetNuiBestTrackingId();
+  if (active_tracking_id != kNuiInvalidTrackingId) {
+    const uint32_t previous_tracking_id = g_engaged_nui_tracking_id;
+    g_engaged_nui_tracking_id = active_tracking_id;
+    if (previous_tracking_id != active_tracking_id) {
+      QueueNuiIdentityCompleteMessage(active_tracking_id,
+                                      "active tracking id");
+    }
   }
   return g_engaged_nui_tracking_id;
 }
 
 void SetEngagedNuiTrackingId(uint32_t tracking_id) {
-  g_engaged_nui_tracking_id = IsNuiReady() ? tracking_id : 0;
+  if (!IsNuiReady()) {
+    g_engaged_nui_tracking_id = 0;
+    return;
+  }
+
+  const uint32_t resolved_tracking_id =
+      tracking_id != kNuiInvalidTrackingId ? tracking_id
+                                           : GetNuiBestTrackingId();
+  const uint32_t previous_tracking_id = g_engaged_nui_tracking_id;
+  g_engaged_nui_tracking_id = resolved_tracking_id;
+  if (resolved_tracking_id != kNuiInvalidTrackingId &&
+      previous_tracking_id != resolved_tracking_id) {
+    QueueNuiIdentityCompleteMessage(resolved_tracking_id,
+                                    "engaged tracking id set", true);
+  }
+}
+
+bool HasNuiUserForSlot(uint32_t nui_slot_index, uint32_t* tracking_id_out) {
+  const uint32_t tracking_id = GetEngagedNuiTrackingId();
+  if (tracking_id_out) {
+    *tracking_id_out = tracking_id;
+  }
+  return nui_slot_index == 0 && HasNuiIdentityPlayer(tracking_id);
 }
 
 bool ReadGuestDwords(uint32_t guest_address, uint32_t* words,
@@ -2857,55 +2818,89 @@ dword_result_t XamNuiGetDeviceStatus_entry(
   status_ptr.Zero();
 
   const bool kinect_initialized = IsNuiReady();
+  uint32_t tracked_count = kinect_initialized ? GetNuiTrackedSkeletonCount() : 0;
+  uint32_t tracking_id =
+      kinect_initialized ? GetEngagedNuiTrackingId() : kNuiInvalidTrackingId;
+  if (kinect_initialized && tracked_count == 0 &&
+      tracking_id != kNuiInvalidTrackingId) {
+    tracked_count = 1;
+  }
+  const uint32_t body_status =
+      tracked_count != 0 ? kNuiBodyStatusTracked
+                         : (kinect_initialized ? kNuiStatusConnected
+                                               : kNuiStatusDisconnected);
   const uint32_t status =
-      kinect_initialized ? kNuiHardwareStatusConnected | kNuiHardwareStatusReady
+      kinect_initialized ? kNuiHardwareStatusConnected |
+                               kNuiHardwareStatusReady |
+                               kNuiHardwareStatusActive
                          : 0;
+  status_ptr->unk0 = status;
+  status_ptr->unk1 = kinect_initialized ? 1 : 0;
+  status_ptr->unk2 = body_status;
   status_ptr->status = status;
+  status_ptr->unk4 = tracking_id;
+  status_ptr->unk5 = tracked_count;
   if (call <= 16 || (call & (call - 1)) == 0) {
-    XELOGI("KINECT: XamNuiGetDeviceStatus #{} wrote status={:08X} result={:08X}",
-           call, status,
+    XELOGI("KINECT: XamNuiGetDeviceStatus #{} wrote status={:08X} "
+           "body_status={:08X} tracking_id={:08X} tracked_count={} "
+           "result={:08X}",
+           call, status, body_status, tracking_id, tracked_count,
            kinect_initialized ? X_ERROR_SUCCESS : 0xC0050006);
   }
   return kinect_initialized ? X_ERROR_SUCCESS : 0xC0050006;
 }
 DECLARE_XAM_EXPORT1(XamNuiGetDeviceStatus, kNone, kStub);
 
-dword_result_t XamUserNuiGetUserIndex_entry(unknown_t unk, lpdword_t index) {
-  XELOGI("KINECT: XamUserNuiGetUserIndex unk={:08X} index_ptr={:08X}",
-         unk.value(), index.guest_address());
-  if (IsNuiReady() && index) {
-    *index = 0;
-    return X_E_SUCCESS;
+dword_result_t XamUserNuiGetUserIndex_entry(dword_t nui_slot_index,
+                                            lpdword_t out_user_index) {
+  uint32_t tracking_id = 0;
+  const bool engaged_slot =
+      HasNuiUserForSlot(nui_slot_index.value(), &tracking_id);
+  const uint32_t out_value =
+      engaged_slot ? GetNuiIdentityUserIndex(tracking_id) : kNuiOutNoUser;
+  if (out_user_index) {
+    *out_user_index = out_value;
   }
-  return X_E_NO_SUCH_USER;
+  XELOGI("KINECT: XamUserNuiGetUserIndex slot={} out_ptr={:08X} "
+         "out={:08X} tracking_id={:08X} engaged_slot={}",
+         nui_slot_index.value(), out_user_index.guest_address(), out_value,
+         tracking_id, engaged_slot ? 1 : 0);
+  return X_E_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndex, kNone, kStub);
 
-dword_result_t XamUserNuiGetUserIndexForSignin_entry(lpdword_t index) {
-  XELOGI("KINECT: XamUserNuiGetUserIndexForSignin index_ptr={:08X}",
-         index.guest_address());
-  for (uint32_t i = 0; i < XUserMaxUserCount; i++) {
-    auto profile = kernel_state()->xam_state()->GetUserProfile(i);
-    if (profile) {
-      *index = i;
-      return X_E_SUCCESS;
-    }
-  }
-
-  return X_E_ACCESS_DENIED;
+dword_result_t XamUserNuiGetUserIndexForSignin_entry() {
+  const uint32_t tracking_id = GetEngagedNuiTrackingId();
+  const uint32_t result = GetNuiIdentityUserIndex(tracking_id);
+  XELOGI("KINECT: XamUserNuiGetUserIndexForSignin -> {:08X}; "
+         "tracking_id={:08X}",
+         result, tracking_id);
+  return result;
 }
-DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndexForSignin, kNone, kImplemented);
+DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndexForSignin, kNone, kStub);
 
-dword_result_t XamUserNuiGetUserIndexForBind_entry(lpdword_t index) {
-  XELOGI("KINECT: XamUserNuiGetUserIndexForBind index_ptr={:08X}",
-         index.guest_address());
-  if (IsNuiReady() && index) {
-    *index = 0;
-    return X_E_SUCCESS;
-  }
-  return X_E_FAIL;
+dword_result_t XamUserNuiGetUserIndexForBind_entry() {
+  const uint32_t tracking_id = GetEngagedNuiTrackingId();
+  const uint32_t result = GetNuiIdentityUserIndex(tracking_id);
+  XELOGI("KINECT: XamUserNuiGetUserIndexForBind -> {:08X}; "
+         "tracking_id={:08X}",
+         result, tracking_id);
+  return result;
 }
 DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndexForBind, kNone, kStub);
+
+dword_result_t XamUserNuiBind_entry() {
+  XELOGI("KINECT: XamUserNuiBind");
+  GetEngagedNuiTrackingId();
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamUserNuiBind, kNone, kStub);
+
+dword_result_t XamUserNuiUnbind_entry() {
+  XELOGI("KINECT: XamUserNuiUnbind");
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamUserNuiUnbind, kNone, kStub);
 
 dword_result_t XamNuiGetDepthCalibration_entry(lpdword_t unk1) {
   XELOGI("KINECT: XamNuiGetDepthCalibration out_ptr={:08X}",
@@ -2916,6 +2911,50 @@ dword_result_t XamNuiGetDepthCalibration_entry(lpdword_t unk1) {
   return X_STATUS_NO_SUCH_FILE;
 }
 DECLARE_XAM_EXPORT1(XamNuiGetDepthCalibration, kNone, kStub);
+
+dword_result_t XamNuiGetLoadedDepthCalibration_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiGetLoadedDepthCalibration {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return 0;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetLoadedDepthCalibration, kNone, kStub);
+
+dword_result_t XamNuiGetTrueColorInfo_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiGetTrueColorInfo {:08X} {:08X} {:08X} {:08X} "
+         "{:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return 0;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetTrueColorInfo, kNone, kStub);
+
+dword_result_t XamNuiGetCameraIntrinsics_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiGetCameraIntrinsics {:08X} {:08X} {:08X} {:08X} "
+         "{:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return 0;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetCameraIntrinsics, kNone, kStub);
+
+dword_result_t XamNuiStoreDepthCalibration_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiStoreDepthCalibration {:08X} {:08X} {:08X} {:08X} "
+         "{:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiStoreDepthCalibration, kNone, kStub);
 
 dword_result_t XamNuiGetDeviceSerialNumber_entry(lpvoid_t buffer,
                                                  dword_t buffer_size) {
@@ -2931,6 +2970,28 @@ dword_result_t XamNuiGetFanRate_entry() {
 }
 DECLARE_XAM_EXPORT1(XamNuiGetFanRate, kNone, kStub);
 
+dword_result_t XamFlushAgraTemperatureReport_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamFlushAgraTemperatureReport {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamFlushAgraTemperatureReport, kNone, kStub);
+
+dword_result_t XamReportKinectSettingsChangedEvent_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamReportKinectSettingsChangedEvent {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamReportKinectSettingsChangedEvent, kNone, kStub);
+
 dword_result_t XamNatalDeviceAudioCalibrate_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
@@ -2941,6 +3002,44 @@ dword_result_t XamNatalDeviceAudioCalibrate_entry(
   return X_STATUS_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamNatalDeviceAudioCalibrate, kNone, kStub);
+
+dword_result_t XamEnableNatalPlayback_entry(dword_t enabled) {
+  g_natal_playback_enabled.store(enabled.value() != 0,
+                                 std::memory_order_relaxed);
+  XELOGI("KINECT: XamEnableNatalPlayback enabled={}",
+         enabled.value() != 0 ? 1 : 0);
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamEnableNatalPlayback, kNone, kStub);
+
+dword_result_t XamSetupCameraPreviewStuff_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamSetupCameraPreviewStuff {:08X} {:08X} {:08X} {:08X} "
+         "{:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamSetupCameraPreviewStuff, kNone, kStub);
+
+dword_result_t XamReleaseCameraPreviewStuff_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamReleaseCameraPreviewStuff {:08X} {:08X} {:08X} {:08X} "
+         "{:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamReleaseCameraPreviewStuff, kNone, kStub);
+
+dword_result_t XamRenderCameraPreviewStuff_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT2(XamRenderCameraPreviewStuff, kNone, kStub, kHighFrequency);
 
 // Skeleton
 qword_result_t XamNuiSkeletonGetBestSkeletonIndex_entry(int_t unk) {
@@ -2978,39 +3077,67 @@ dword_result_t XamNuiCameraTiltReportStatus_entry(unknown_t unk1,
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraTiltReportStatus, kNone, kStub);
 
-dword_result_t XamNuiCameraElevationGetAngle_entry(lpqword_t unk1,
-                                                   lpdword_t unk2) {
+dword_result_t XamNuiCameraAdjustTilt_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiCameraAdjustTilt {:08X} {:08X} {:08X} {:08X} "
+         "{:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraAdjustTilt, kNone, kStub);
+
+dword_result_t XamNuiCameraElevationGetAngle_entry(lpdword_t angle_ptr,
+                                                   lpdword_t status_ptr) {
   XELOGI("KINECT: XamNuiCameraElevationGetAngle angle_ptr={:08X} "
          "status_ptr={:08X}",
-         unk1.guest_address(), unk2.guest_address());
-  /* Notes:
-     - Xam 12611 does not show what unk1 is used for (Ghidra)
-  */
-  uint32_t tilt_status[] = {0x58745373, 0x50};  // (XtSs)? & bytes to copy
-  X_STATUS result = XamNuiCameraTiltGetStatus_entry(tilt_status);
-  if (XSUCCEEDED(result)) {
-    // operation here
-    // *unk1 = output1
-    // *unk2 = output2
+         angle_ptr.guest_address(), status_ptr.guest_address());
+  if (angle_ptr) {
+    *angle_ptr = 0;
   }
-  return result;
+  if (status_ptr) {
+    *status_ptr = 0;
+  }
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationGetAngle, kNone, kStub);
 
-dword_result_t XamNuiCameraElevationSetAngle_entry(unknown_t unk1,
-                                                   unknown_t unk2,
-                                                   unknown_t unk3) {
-  XELOGI("KINECT: XamNuiCameraElevationSetAngle {:08X} {:08X} {:08X}",
-         unk1.value(), unk2.value(), unk3.value());
+dword_result_t XamNuiCameraElevationSetAngle_entry(dword_t angle) {
+  // Do not drive the host Kinect motor from guest requests. Some titles repeatedly
+  // request a downward tilt during init; reporting success keeps the title moving
+  // without physically moving the sensor.
+  XELOGI("KINECT: XamNuiCameraElevationSetAngle angle={} ignored",
+         int32_t(angle.value()));
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetAngle, kNone, kStub);
+
+dword_result_t XamNuiCameraElevationAutoTilt_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiCameraElevationAutoTilt {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationAutoTilt, kNone, kStub);
 
 dword_result_t XamNuiCameraElevationStopMovement_entry(unknown_t unk1) {
   XELOGI("KINECT: XamNuiCameraElevationStopMovement {:08X}", unk1.value());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationStopMovement, kNone, kStub);
+
+dword_result_t XamNuiCameraElevationSetCallback_entry(lpvoid_t callback,
+                                                      lpvoid_t context) {
+  XELOGI("KINECT: XamNuiCameraElevationSetCallback callback={:08X} "
+         "context={:08X}",
+         callback.guest_address(), context.guest_address());
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetCallback, kNone, kStub);
 
 dword_result_t XamNuiCameraGetTiltControllerType_entry() {
   XELOGI("KINECT: XamNuiCameraGetTiltControllerType");
@@ -3061,6 +3188,17 @@ dword_result_t XamNuiCameraRememberFloor_entry(unknown_t unk1,
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraRememberFloor, kNone, kStub);
 
+dword_result_t XamNuiCameraElevationReverseAutoTilt_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiCameraElevationReverseAutoTilt {:08X} {:08X} "
+         "{:08X} {:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationReverseAutoTilt, kNone, kStub);
+
 dword_result_t XamNuiCameraTiltSetCallback_entry(unknown_t callback,
                                                  unknown_t context) {
   XELOGI("KINECT: XamNuiCameraTiltSetCallback callback={:08X} context={:08X}",
@@ -3088,27 +3226,51 @@ dword_result_t XamNuiIsDeviceReady_entry() {
 }
 DECLARE_XAM_EXPORT1(XamNuiIsDeviceReady, kNone, kImplemented);
 
+dword_result_t XamNuiSetForceDeviceOff_entry(dword_t force_off) {
+  const bool forced_off = force_off.value() != 0;
+  g_nui_force_device_off.store(forced_off, std::memory_order_relaxed);
+  if (forced_off) {
+    g_engaged_nui_tracking_id = 0;
+  }
+  XELOGI("KINECT: XamNuiSetForceDeviceOff force_off={}",
+         forced_off ? 1 : 0);
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiSetForceDeviceOff, kNone, kStub);
+
+dword_result_t XamKinectGetHardwareType_entry() {
+  const uint32_t hardware_type = IsNuiReady() ? 1 : 0;
+  XELOGI("KINECT: XamKinectGetHardwareType -> {:08X}", hardware_type);
+  return hardware_type;
+}
+DECLARE_XAM_EXPORT1(XamKinectGetHardwareType, kNone, kStub);
+
+dword_result_t XamLoaderIsKinectUIPreferredForLogonTitle_entry() {
+  const uint32_t preferred = IsNuiReady() ? 1 : 0;
+  XELOGI("KINECT: XamLoaderIsKinectUIPreferredForLogonTitle -> {:08X}",
+         preferred);
+  return preferred;
+}
+DECLARE_XAM_EXPORT1(XamLoaderIsKinectUIPreferredForLogonTitle, kNone, kStub);
+
 dword_result_t XamIsNuiAutomationEnabled_entry(unknown_t unk1, unknown_t unk2) {
-  /* Notes:
-     - XamIsNuiAutomationEnabled = XamIsNatalPlaybackEnabled
-     - Always returns X_E_SUCCESS? Maybe check later versions
-     - Recieves param but never interacts with them
-     - No Operations
-  */
-  return X_ERROR_SUCCESS;
+  return g_nui_automation_enabled.load(std::memory_order_relaxed) ? 1 : 0;
 }
 DECLARE_XAM_EXPORT2(XamIsNuiAutomationEnabled, kNone, kStub, kHighFrequency);
 
 dword_result_t XamIsNatalPlaybackEnabled_entry(unknown_t unk1, unknown_t unk2) {
-  /* Notes:
-     - XamIsNuiAutomationEnabled = XamIsNatalPlaybackEnabled
-     - Always returns X_E_SUCCESS? Maybe check later versions
-     - Recieves param but never interacts with them
-     - No Operations
-  */
-  return X_ERROR_SUCCESS;
+  return g_natal_playback_enabled.load(std::memory_order_relaxed) ? 1 : 0;
 }
 DECLARE_XAM_EXPORT2(XamIsNatalPlaybackEnabled, kNone, kStub, kHighFrequency);
+
+dword_result_t XamEnableNuiAutomation_entry(dword_t enabled) {
+  g_nui_automation_enabled.store(enabled.value() != 0,
+                                 std::memory_order_relaxed);
+  XELOGI("KINECT: XamEnableNuiAutomation enabled={}",
+         enabled.value() != 0 ? 1 : 0);
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamEnableNuiAutomation, kNone, kStub);
 
 dword_result_t XamNuiIsChatMicEnabled_entry() {
   /* Notes:
@@ -3125,6 +3287,13 @@ dword_result_t XamNuiIsChatMicEnabled_entry() {
 }
 DECLARE_XAM_EXPORT1(XamNuiIsChatMicEnabled, kNone, kImplemented);
 
+dword_result_t XamNuiEnableChatMic_entry(dword_t enabled) {
+  XELOGI("KINECT: XamNuiEnableChatMic enabled={}",
+         enabled.value() != 0 ? 1 : 0);
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiEnableChatMic, kNone, kStub);
+
 /* HUD Notes:
    - XamNuiHudGetEngagedTrackingID, XamNuiHudIsEnabled,
    XamNuiHudSetEngagedTrackingID, XamNuiHudInterpretFrame, and
@@ -3137,9 +3306,7 @@ char nui_unknown_2 = '\0';
 dword_result_t XamNuiHudSetEngagedTrackingID_entry(dword_t id) {
   XELOGI("KINECT: XamNuiHudSetEngagedTrackingID id={:08X}", id.value());
   if (IsNuiReady()) {
-    const uint32_t tracking_id = id;
-    SetEngagedNuiTrackingId(tracking_id ? tracking_id
-                                        : GetSyntheticTrackingId());
+    SetEngagedNuiTrackingId(id);
     nui_unknown_1 = 1;
     return X_STATUS_SUCCESS;
   }
@@ -3160,8 +3327,7 @@ DECLARE_XAM_EXPORT1(XamNuiHudSetEngagedTrackingID, kNone, kImplemented);
 qword_result_t XamNuiHudGetEngagedTrackingID_entry() {
   XELOGI("KINECT: XamNuiHudGetEngagedTrackingID");
   if (IsNuiReady()) {
-    const uint32_t tracking_id = GetEngagedNuiTrackingId();
-    return tracking_id ? tracking_id : GetSyntheticTrackingId();
+    return GetEngagedNuiTrackingId();
   }
 
   if (nui_unknown_1 != 0) {
@@ -3241,6 +3407,116 @@ void XamNuiHudGetVersions_entry(lpqword_t unk1, lpqword_t unk2) {
   }
 }
 DECLARE_XAM_EXPORT1(XamNuiHudGetVersions, kNone, kImplemented);
+
+dword_result_t XamNuiGetSystemGestureControl_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiGetSystemGestureControl {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return 0;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetSystemGestureControl, kNone, kStub);
+
+dword_result_t XamNuiHudInterpretFrame_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiHudInterpretFrame {:08X} {:08X} {:08X} {:08X} "
+         "{:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiHudInterpretFrame, kNone, kStub);
+
+dword_result_t XamNuiHudEnableInputFilter_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiHudEnableInputFilter {:08X} {:08X} {:08X} {:08X} "
+         "{:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiHudEnableInputFilter, kNone, kStub);
+
+dword_result_t ControlPackGetCursorPosition_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: ControlPackGetCursorPosition {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(ControlPackGetCursorPosition, kNone, kStub);
+
+dword_result_t ControlPackShouldShowCursor_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: ControlPackShouldShowCursor {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return IsNuiReady() ? 1 : 0;
+}
+DECLARE_XAM_EXPORT1(ControlPackShouldShowCursor, kNone, kStub);
+
+dword_result_t ControlpackNuiCursorSetTrackingId_entry(
+    dword_t tracking_id, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  if (tracking_id.value() != 0) {
+    SetEngagedNuiTrackingId(tracking_id.value());
+  }
+  XELOGI("KINECT: ControlpackNuiCursorSetTrackingId {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}; engaged={:08X}",
+         tracking_id.value(), uint32_t(r4), uint32_t(r5), uint32_t(r6),
+         uint32_t(r7), uint32_t(r8), GetEngagedNuiTrackingId());
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(ControlpackNuiCursorSetTrackingId, kNone, kStub);
+
+dword_result_t ControlPackSideNavControlGetNuiHandle_entry() {
+  const uint32_t handle = IsNuiReady() ? 1 : 0;
+  XELOGI("KINECT: ControlPackSideNavControlGetNuiHandle -> {:08X}", handle);
+  return handle;
+}
+DECLARE_XAM_EXPORT1(ControlPackSideNavControlGetNuiHandle, kNone, kStub);
+
+dword_result_t ControlPackSimpleCursorGetRayFromScreenPosition_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: ControlPackSimpleCursorGetRayFromScreenPosition {:08X} "
+         "{:08X} {:08X} {:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(ControlPackSimpleCursorGetRayFromScreenPosition, kNone,
+                    kStub);
+
+dword_result_t XamNuiNatalCameraUpdateStarting_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiNatalCameraUpdateStarting {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiNatalCameraUpdateStarting, kNone, kStub);
+
+dword_result_t XamNuiNatalCameraUpdateComplete_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiNatalCameraUpdateComplete {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiNatalCameraUpdateComplete, kNone, kStub);
 
 // UI
 dword_result_t XamShowNuiTroubleshooterUI_entry(dword_t user_index,
@@ -3378,6 +3654,32 @@ void XamShowNuiDirtyDiscErrorUI_entry(unknown_t unk1) {
 }
 DECLARE_XAM_EXPORT1(XamShowNuiDirtyDiscErrorUI, kNone, kStub);
 
+#define XAM_SHOW_NUI_SUCCESS_STUB(name)                                  \
+  dword_result_t name##_entry(unknown_t r3, unknown_t r4, unknown_t r5,   \
+                              unknown_t r6, unknown_t r7, unknown_t r8) { \
+    XELOGI("KINECT: " #name " {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", \
+           uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6),         \
+           uint32_t(r7), uint32_t(r8));                                   \
+    return X_ERROR_SUCCESS;                                               \
+  }                                                                       \
+  DECLARE_XAM_EXPORT1(name, kNone, kStub)
+
+XAM_SHOW_NUI_SUCCESS_STUB(XamTestShowNuiTroubleshooterUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiCommunitySessionsUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiFriendsUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiGameInviteUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiMarketplaceDownloadItemsUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiMessageBoxUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiPartyUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiFriendRequestUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiControllerRequiredUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiGamesUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiMessagesUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiJoinSessionInProgressUI);
+XAM_SHOW_NUI_SUCCESS_STUB(XamShowNuiVideoRichPresenceUI);
+
+#undef XAM_SHOW_NUI_SUCCESS_STUB
+
 /* XamNuiIdentity Notes:
    - most require message calls to xam in 0x0002Cxxx area
 */
@@ -3393,42 +3695,110 @@ qword_result_t XamNuiIdentityGetSessionId_entry() {
 }
 DECLARE_XAM_EXPORT1(XamNuiIdentityGetSessionId, kNone, kImplemented);
 
-dword_result_t XamNuiIdentityEnrollForSignIn_entry(dword_t unk1, qword_t unk2,
-                                                   qword_t unk3, dword_t unk4) {
-  XELOGI("KINECT: XamNuiIdentityEnrollForSignIn {:08X} {:016X} {:016X} "
-         "{:08X}",
-         unk1.value(), unk2.value(), unk3.value(), unk4.value());
-  /* Notes:
-     - Decompiler issues so double check
-  */
-  if (IsNuiReady()) {
-    return X_STATUS_SUCCESS;
+bool WriteNuiEnrollmentInfo(uint32_t guest_address, uint32_t user_index,
+                            uint32_t enrollment_flags) {
+  if (!guest_address || !kernel_state()) {
+    return false;
+  }
+  auto* info =
+      kernel_state()->memory()->TranslateVirtual<uint8_t*>(guest_address);
+  if (!info) {
+    return false;
+  }
+  std::memset(info, 0, 8);
+  xe::store_and_swap<uint32_t>(info + 0x00, user_index);
+  xe::store_and_swap<uint32_t>(info + 0x04, enrollment_flags);
+  return true;
+}
+
+dword_result_t XamNuiIdentityGetEnrollmentInfo_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  uint32_t requested_enrollment_index = uint32_t(r3);
+  uint32_t info_address = uint32_t(r4);
+
+  if (!kernel_state()->memory()->TranslateVirtual<uint8_t*>(info_address) &&
+      kernel_state()->memory()->TranslateVirtual<uint8_t*>(uint32_t(r3))) {
+    info_address = uint32_t(r3);
+    requested_enrollment_index =
+        GetNuiIdentityEnrollmentIndex(GetEngagedNuiTrackingId());
   }
 
-  if (XamNuiHudIsEnabled_entry() == false) {
-    return X_E_FAIL;
-  }
-  // buffer [2]
-  // buffer[0] = unk
-  // var = unk4
-  // return func(0xfe,0x2c010,buffer,0xc,unk3);
-  return X_E_FAIL;
+  const uint32_t tracking_id = GetEngagedNuiTrackingId();
+  const bool active_enrollment =
+      requested_enrollment_index == GetNuiIdentityEnrollmentIndex(tracking_id);
+  const uint32_t user_index =
+      active_enrollment ? GetNuiIdentityUserIndex(tracking_id)
+                        : kNuiUserIndexNone;
+  const uint32_t enrollment_flags =
+      active_enrollment ? GetNuiIdentityEnrollmentFlags(tracking_id) : 0;
+  const bool written =
+      WriteNuiEnrollmentInfo(info_address, user_index, enrollment_flags);
+
+  XELOGI("KINECT: XamNuiIdentityGetEnrollmentInfo {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}; tracking_id={:08X} enrollment={:08X} "
+         "user={:08X} flags={:08X} written={}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8), tracking_id, requested_enrollment_index, user_index,
+         enrollment_flags, written ? 1 : 0);
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiIdentityGetEnrollmentInfo, kNone, kStub);
+
+dword_result_t XamNuiIdentityUnenroll_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiIdentityUnenroll {:08X} {:08X} {:08X} {:08X} "
+         "{:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiIdentityUnenroll, kNone, kStub);
+
+dword_result_t XamNuiIdentityGetColorTexture_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiIdentityGetColorTexture {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8));
+  return 0;
+}
+DECLARE_XAM_EXPORT1(XamNuiIdentityGetColorTexture, kNone, kStub);
+
+dword_result_t XamNuiIdentityEnrollForSignIn_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  const uint32_t tracking_id = ResolveNuiIdentityTrackingId(uint32_t(r3));
+  const uint32_t force_enrollment_index = uint32_t(r4);
+  const uint32_t flags = uint32_t(r5);
+  SetEngagedNuiTrackingId(tracking_id);
+  QueueNuiIdentityCompleteMessage(tracking_id, "enroll for sign-in", true,
+                                  kNuiIdentityOperationEnroll);
+  XELOGI("KINECT: XamNuiIdentityEnrollForSignIn {:08X} {:08X} {:08X} "
+         "{:08X} {:08X} {:08X} -> {:08X}; tracking_id={:08X} "
+         "force_enrollment={:08X} flags={:08X}",
+         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
+         uint32_t(r8), kNuiIdentityPending, tracking_id,
+         force_enrollment_index, flags);
+  return kNuiIdentityPending;
 }
 DECLARE_XAM_EXPORT1(XamNuiIdentityEnrollForSignIn, kNone, kStub);
 
 dword_result_t XamNuiIdentityIdentifyWithBiometric_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  const uint32_t tracking_id =
-      uint32_t(r3) ? uint32_t(r3) : GetEngagedNuiTrackingId();
-  if (tracking_id) {
-    SetEngagedNuiTrackingId(tracking_id);
-  }
+  const uint32_t tracking_id = ResolveNuiIdentityTrackingId(uint32_t(r3));
+  const uint32_t flags = uint32_t(r4);
+  SetEngagedNuiTrackingId(tracking_id);
+  QueueNuiIdentityCompleteMessage(tracking_id, "identify with biometric", true,
+                                  kNuiIdentityOperationIdentify);
   XELOGI("KINECT: XamNuiIdentityIdentifyWithBiometric {:08X} {:08X} {:08X} "
-         "{:08X} {:08X} {:08X}; tracking_id={:08X}",
+         "{:08X} {:08X} {:08X} -> {:08X}; tracking_id={:08X} flags={:08X}",
          uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
-         uint32_t(r8), GetEngagedNuiTrackingId());
-  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
+         uint32_t(r8), kNuiIdentityPending, tracking_id, flags);
+  return kNuiIdentityPending;
 }
 DECLARE_XAM_EXPORT1(XamNuiIdentityIdentifyWithBiometric, kNone, kStub);
 
@@ -3443,28 +3813,63 @@ dword_result_t XamNuiIdentityGetQualityFlags_entry(
 }
 DECLARE_XAM_EXPORT1(XamNuiIdentityGetQualityFlags, kNone, kStub);
 
+bool WriteNuiIdentityMessage(uint32_t guest_address,
+                             const NuiIdentityCompatMessage& message) {
+  if (!guest_address || !kernel_state()) {
+    return false;
+  }
+  auto* target =
+      kernel_state()->memory()->TranslateVirtual<uint8_t*>(guest_address);
+  if (!target) {
+    return false;
+  }
+
+  constexpr uint32_t kMessageSize = 0x1C;
+  std::memset(target, 0, kMessageSize);
+  xe::store_and_swap<uint32_t>(target + 0x00, message.message_id);
+  xe::store_and_swap<uint32_t>(target + 0x04, message.operation_id);
+  xe::store_and_swap<uint32_t>(target + 0x08, message.tracking_id);
+  xe::store_and_swap<uint32_t>(target + 0x0C, message.frame_number);
+  if (message.message_id == kNuiIdentityMessageFrameProcessed) {
+    xe::store_and_swap<uint32_t>(target + 0x10, message.quality_flags);
+  } else {
+    xe::store_and_swap<uint32_t>(target + 0x10, message.result);
+    xe::store_and_swap<uint32_t>(target + 0x14, message.enrollment_index);
+    xe::store_and_swap<uint32_t>(target + 0x18, message.profile_matched);
+  }
+  return true;
+}
+
 dword_result_t XamNuiIdentityGetQualityFlagsMessage_entry(
     lpvoid_t message, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  const uint32_t tracking_id = GetEngagedNuiTrackingId();
-  const bool has_player = HasNuiIdentityPlayer(tracking_id);
-  if (message && has_player) {
-    auto* p = static_cast<uint8_t*>(message);
-    std::memset(p, 0, 0x1C);
-    xe::store_and_swap<uint32_t>(p + 0x00, 1);
-    xe::store_and_swap<uint32_t>(p + 0x04, 1);
-    xe::store_and_swap<uint32_t>(p + 0x08, tracking_id);
-    xe::store_and_swap<uint32_t>(p + 0x0C, GetNuiSkeletonFrameNumber());
-    xe::store_and_swap<uint32_t>(p + 0x10, X_STATUS_SUCCESS);
-    xe::store_and_swap<uint32_t>(p + 0x14,
-                                 GetNuiIdentityEnrollmentIndex(tracking_id));
-    xe::store_and_swap<uint32_t>(p + 0x18, 1);
+  NuiIdentityCompatMessage identity_message = {};
+  bool dequeued = PopNuiIdentityMessage(&identity_message);
+  if (!dequeued && IsNuiReady()) {
+    bool expected = false;
+    if (g_nui_identity_poll_fallback_message_queued.compare_exchange_strong(
+            expected, true, std::memory_order_relaxed)) {
+      QueueNuiIdentityCompleteMessage(kNuiInvalidTrackingId,
+                                      "message poll fallback", true,
+                                      kNuiIdentityOperationIdentify);
+      dequeued = PopNuiIdentityMessage(&identity_message);
+    }
   }
-  const uint32_t result = has_player ? X_STATUS_SUCCESS : X_E_NO_MORE_FILES;
+  const bool written =
+      dequeued ? WriteNuiIdentityMessage(message.guest_address(),
+                                         identity_message)
+               : false;
+  const uint32_t result =
+      dequeued && written ? X_STATUS_SUCCESS : X_E_NO_MORE_FILES;
   XELOGI("KINECT: XamNuiIdentityGetQualityFlagsMessage msg={:08X} "
-         "{:08X} {:08X} {:08X} {:08X} {:08X} -> {:08X}; tracking_id={:08X}",
+         "{:08X} {:08X} {:08X} {:08X} {:08X} -> {:08X}; dequeued={} "
+         "written={} tracking_id={:08X} operation={} enrollment={:08X} "
+         "user={:08X}",
          message.guest_address(), uint32_t(r4), uint32_t(r5), uint32_t(r6),
-         uint32_t(r7), uint32_t(r8), result, tracking_id);
+         uint32_t(r7), uint32_t(r8), result, dequeued ? 1 : 0,
+         written ? 1 : 0, identity_message.tracking_id,
+         identity_message.operation_id, identity_message.enrollment_index,
+         identity_message.user_index);
   return result;
 }
 DECLARE_XAM_EXPORT1(XamNuiIdentityGetQualityFlagsMessage, kNone, kStub);
@@ -3497,15 +3902,21 @@ dword_result_t XamUserNuiEnableBiometric_entry(dword_t user_index,
 }
 DECLARE_XAM_EXPORT1(XamUserNuiEnableBiometric, kNone, kStub);
 
-dword_result_t XamUserNuiGetEnrollmentIndex_entry(dword_t user_index,
-                                                  lpdword_t index) {
-  XELOGI("KINECT: XamUserNuiGetEnrollmentIndex user={} index_ptr={:08X}",
-         user_index.value(), index.guest_address());
-  if (IsNuiReady() && index) {
-    *index = 0;
-    return X_E_SUCCESS;
+dword_result_t XamUserNuiGetEnrollmentIndex_entry(
+    dword_t nui_slot_index, lpdword_t out_enrollment_index) {
+  uint32_t tracking_id = 0;
+  const bool engaged_slot =
+      HasNuiUserForSlot(nui_slot_index.value(), &tracking_id);
+  const uint32_t out_value =
+      engaged_slot ? GetNuiIdentityEnrollmentIndex(tracking_id) : kNuiOutNoUser;
+  if (out_enrollment_index) {
+    *out_enrollment_index = out_value;
   }
-  return X_E_FAIL;
+  XELOGI("KINECT: XamUserNuiGetEnrollmentIndex slot={} out_ptr={:08X} "
+         "out={:08X} tracking_id={:08X} engaged_slot={}",
+         nui_slot_index.value(), out_enrollment_index.guest_address(),
+         out_value, tracking_id, engaged_slot ? 1 : 0);
+  return X_E_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamUserNuiGetEnrollmentIndex, kNone, kStub);
 

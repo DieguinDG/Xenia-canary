@@ -511,8 +511,7 @@ dword_result_t NtQueryFullAttributesFile_entry(
   // handle (root_directory) and the name has no device prefix, resolve it
   // against that root entry. The previous code asserted and then resolved the
   // bare relative path absolutely, which fails for titles that query a file
-  // inside a mounted package by handle+name (e.g. JD2019 sizing its NUI
-  // databases before reading/decompressing them).
+  // inside a mounted package by handle+name before reading/decompressing it.
   vfs::Entry* entry = nullptr;
   if (root_entry && target_path.find(':') == std::string::npos) {
     entry = target_path.empty() ? root_entry
@@ -788,8 +787,8 @@ DECLARE_XBOXKRNL_EXPORT1(IoDeleteDevice, kFileSystem, kStub);
 // (XMountUtilityDrive) builds an IRP via IoBuildDeviceIoControlRequest and calls
 // the driver, then dismounts. Leaving IoBuildDeviceIoControlRequest as an
 // undefined extern returned NULL (no IRP), so the cache mount failed and titles
-// that stage decompressed data through the cache (e.g. JD2019's NUI databases)
-// could not proceed. These mirror the older working behaviour.
+// that stage decompressed data through the cache could not proceed. These mirror
+// the older working behaviour.
 void LogIoCompatibilityCall(const char* name, uint32_t r3, uint32_t r4,
                             uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8) {
   static std::atomic<uint32_t> call_count{0};
