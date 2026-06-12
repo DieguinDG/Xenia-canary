@@ -476,7 +476,11 @@ class KinectV1SkeletonRuntime {
     auto event = kernel_state()->object_table()->LookupObject<XEvent>(
         event_handle);
     if (event) {
-      event->Set(0, false);
+      // Pulse, don't Set: an XDK NUI frame event signals once per frame and then
+      // returns non-signaled (NuiSetFrameEndEvent semantics). Leaving a manual-
+      // reset event permanently Set makes a consumer that doesn't reset it (DC3's
+      // SkeletonUpdateThread) busy-spin and freeze.
+      event->Pulse(0, false);
     }
   }
 
@@ -512,7 +516,7 @@ class KinectV1SkeletonRuntime {
     auto event = kernel_state()->object_table()->LookupObject<XEvent>(
         event_handle);
     if (event) {
-      event->Set(0, false);
+      event->Pulse(0, false);  // see SignalImageFrameEvent: pulse per frame
     }
   }
 
@@ -1066,6 +1070,25 @@ class KinectV1SkeletonRuntime {
         flat_row[x * 2 + 1] = static_cast<uint8_t>(packed & 0xFF);
         stride_row[x * 2] = static_cast<uint8_t>(packed >> 8);
         stride_row[x * 2 + 1] = static_cast<uint8_t>(packed & 0xFF);
+      }
+    }
+    // Also fill a title-managed NUI depth surface (e.g. Dance Central 3), if the
+    // GPU shared-memory uploader registered one. Same 384-wide, pitch-768,
+    // big-endian layout as the stride buffer above. The registered address is a
+    // physical guest address, so translate via TranslatePhysical.
+    const uint32_t title_depth_addr = memory->nui_title_depth_surface_addr();
+    if (title_depth_addr &&
+        memory->nui_title_depth_surface_size() >= stride_size) {
+      if (auto* title = memory->TranslatePhysical<uint8_t*>(title_depth_addr)) {
+        for (uint32_t y = 0; y < kNuiDepthHeight; ++y) {
+          uint8_t* title_row = title + y * stride_width * sizeof(uint16_t);
+          std::memset(title_row, 0, stride_width * sizeof(uint16_t));
+          for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
+            const uint16_t packed = latest_depth_[y * kNuiDepthWidth + x];
+            title_row[x * 2] = static_cast<uint8_t>(packed >> 8);
+            title_row[x * 2 + 1] = static_cast<uint8_t>(packed & 0xFF);
+          }
+        }
       }
     }
     if (mini || mini128) {
@@ -1700,7 +1723,7 @@ class KinectV1SkeletonRuntime {
     auto event = kernel_state()->object_table()->LookupObject<XEvent>(
         event_handle);
     if (event) {
-      event->Set(0, false);
+      event->Pulse(0, false);  // see SignalImageFrameEvent: pulse per frame
     }
   }
 
@@ -1909,8 +1932,21 @@ uint32_t GetNuiBestSkeletonIndex() {
 }
 
 bool HasNuiIdentityPlayer(uint32_t tracking_id) {
-  return IsNuiReady() && GetNuiTrackedSkeletonCount() != 0 &&
-         tracking_id != kNuiInvalidTrackingId;
+  if (!IsNuiReady()) {
+    return false;
+  }
+  // An engaged/synthetic tracking id counts as an identified player even before
+  // depth segmentation yields a fully-tracked skeleton. Without this the NUI
+  // identity "complete" message (XamNuiIdentityGetQualityFlagsMessage) is never
+  // delivered, so MULTI-PLAYER titles (DC3, JD2019) hang on the Kinect sign-in /
+  // player-join screen waiting for an identity result that never arrives.
+  // Single-player DC1 never reaches this path. Matches the known-good old fork.
+  if (tracking_id != kNuiInvalidTrackingId &&
+      tracking_id != kNuiIdentityNoEnrollmentIndex) {
+    return true;
+  }
+  return GetNuiTrackedSkeletonCount() != 0 &&
+         GetNuiBestTrackingId() != kNuiInvalidTrackingId;
 }
 
 uint32_t GetNuiIdentityEnrollmentIndex(uint32_t tracking_id) {
@@ -2702,6 +2738,26 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
   if (command_value == 0x00001402) {
     const uint32_t out_frame_ptr = request_words[0];
     const uint32_t out_frame_size = request_words[1];
+    // Throttle the skeleton poll to the sensor cadence ONLY while a body is
+    // actively tracked (injection state >= 2 = the wrote=1 path that leaks x64
+    // stackpoints). The title's NUI thread otherwise calls this hundreds of
+    // times per rendered frame, overflowing the backend stackpoint table
+    // ("Overflowed stackpoints"). Time-based and gated so early boot (no body,
+    // state < 2) is NEVER blocked — blocking there stalled the pre-logo init.
+    if (GetNuiInjectionState() >= 2) {
+      constexpr int64_t kMinSkeletonPollIntervalNs = 33'000'000;  // ~30 Hz
+      static std::atomic<int64_t> last_skeleton_poll_ns{0};
+      const int64_t now_ns =
+          std::chrono::steady_clock::now().time_since_epoch().count();
+      const int64_t prev = last_skeleton_poll_ns.load(std::memory_order_relaxed);
+      const int64_t wait_ns = kMinSkeletonPollIntervalNs - (now_ns - prev);
+      if (wait_ns > 0 && wait_ns <= kMinSkeletonPollIntervalNs) {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(wait_ns));
+      }
+      last_skeleton_poll_ns.store(
+          std::chrono::steady_clock::now().time_since_epoch().count(),
+          std::memory_order_relaxed);
+    }
     const bool wrote =
         request_readable && out_frame_ptr &&
         out_frame_size >= static_cast<uint32_t>(sizeof(X_NUI_SKELETON_FRAME)) &&
@@ -2870,10 +2926,17 @@ dword_result_t XamNuiGetDeviceStatus_entry(
 }
 DECLARE_XAM_EXPORT1(XamNuiGetDeviceStatus, kNone, kStub);
 
-dword_result_t XamUserNuiGetUserIndex_entry(unknown_t unk, lpdword_t index) {
-  XELOGI("KINECT: XamUserNuiGetUserIndex unk={:08X} index_ptr={:08X}",
-         unk.value(), index.guest_address());
-  if (IsNuiReady() && index) {
+dword_result_t XamUserNuiGetUserIndex_entry(dword_t enrollment_index,
+                                            lpdword_t index) {
+  XELOGI("KINECT: XamUserNuiGetUserIndex enrollment={} index_ptr={:08X}",
+         enrollment_index.value(), index.guest_address());
+  // Per nuiIdentity.h: there are NUI_IDENTITY_MAX_ENROLLMENT_COUNT (8) enrollment
+  // slots, each bound to at most ONE user (NUI_ENROLLMENT_INFORMATION.dwUserIndex).
+  // The title enumerates all 8 to build the enrollment->user map. The old stub
+  // returned user 0 for EVERY slot, telling the title 8 enrollments all belong to
+  // user 0 and breaking identity resolution. Model a single enrolled synthetic
+  // player at slot 0 (user 0); all other slots are empty.
+  if (IsNuiReady() && index && enrollment_index == 0) {
     *index = 0;
     return X_E_SUCCESS;
   }
@@ -2930,6 +2993,39 @@ dword_result_t XamNuiGetFanRate_entry() {
   return 0;
 }
 DECLARE_XAM_EXPORT1(XamNuiGetFanRate, kNone, kStub);
+
+// XamNuiGetTrueColorInfo (xam ord 0x8DF).
+// Internal XAM export (not in the public xam.h). Dance Central 3 resolves this
+// at runtime via XexGetProcedureAddress during the Kinect menu path (the menu
+// shows the live color camera). With it unimplemented the lookup returned NULL,
+// the game skipped true-color setup and stalled on a black loading screen.
+//
+// Signature unknown from public headers -> we log the raw guest args so the
+// real layout can be confirmed from a trace, and report "true color available"
+// (640x480, the resolution Xenia already feeds for the color stream).
+dword_result_t XamNuiGetTrueColorInfo_entry(dword_t arg0, dword_t arg1,
+                                            dword_t out_ptr, dword_t out_size) {
+  // Observed call: arg0=1 (a type/flag), arg1=0, out_ptr=guest buffer,
+  // out_size=4 (a single dword). arg0 is NOT a pointer.
+  XELOGI(
+      "KINECT: XamNuiGetTrueColorInfo arg0={:08X} arg1={:08X} out_ptr={:08X} "
+      "out_size={:08X} ready={}",
+      arg0.value(), arg1.value(), out_ptr.value(), out_size.value(),
+      IsNuiReady());
+  // Write a zeroed info word into the caller's output buffer (out_size bytes,
+  // observed as 4) and report success so the true-color setup path proceeds.
+  // Guard the pointer so a non-pointer/garbage value can never fault the host.
+  const uint32_t guest_addr = out_ptr.value();
+  if (guest_addr >= 0x10000 && out_size.value() >= sizeof(uint32_t)) {
+    auto out =
+        kernel_state()->memory()->TranslateVirtual<xe::be<uint32_t>*>(guest_addr);
+    if (out) {
+      *out = 0u;
+    }
+  }
+  return X_E_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetTrueColorInfo, kNone, kStub);
 
 dword_result_t XamNatalDeviceAudioCalibrate_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,

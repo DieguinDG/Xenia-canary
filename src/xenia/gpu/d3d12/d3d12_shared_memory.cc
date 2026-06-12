@@ -344,9 +344,32 @@ bool D3D12SharedMemory::UploadRanges(
 
       if (start_access == xe::memory::PageAccess::kNoAccess ||
           end_access == xe::memory::PageAccess::kNoAccess) {
-        XELOGE("Invalid upload range for GPU: {:08X} length {:08X}",
-               upload_range_start, upload_range_length);
-        return false;
+        // Kinect titles (e.g. Dance Central 3) point a depth-camera texture at a
+        // physical large page that the NUI driver DMA-fills on real hardware.
+        // The emulator never reserves that page, so it reads as unmapped here.
+        // Detect that surface by its size (320x240 16-bit padded to 384 px wide,
+        // ~0x2D000 bytes), back it, and register it so the NUI runtime can fill
+        // it with the real Kinect depth each frame. Without this the title hangs
+        // on the Kinect sign-in / identity screen waiting for a valid depth feed.
+        const uint32_t length_bytes = upload_range_length << page_size_log2();
+        bool backed = false;
+        if (length_bytes >= 0x2C000 && length_bytes <= 0x2F000 &&
+            memory().GetPhysicalHeap()->AllocFixed(
+                range_start_addr, length_bytes, 1u << page_size_log2(),
+                xe::kMemoryAllocationReserve | xe::kMemoryAllocationCommit,
+                xe::kMemoryProtectRead | xe::kMemoryProtectWrite)) {
+          memory().SetNuiTitleDepthSurface(range_start_addr, length_bytes);
+          XELOGW(
+              "NUI depth surface backed + registered for runtime fill: "
+              "{:08X} length {:08X}",
+              range_start_addr, length_bytes);
+          backed = true;
+        }
+        if (!backed) {
+          XELOGE("Invalid upload range for GPU: {:08X} length {:08X}",
+                 upload_range_start, upload_range_length);
+          return false;
+        }
       }
     }
 

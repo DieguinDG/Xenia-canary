@@ -656,6 +656,12 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
   static constexpr NuiImageLayout kLayouts[] = {
       {0x00010450, 0x0000F8B0, 0x0000FBD8},
       {-0x00002680, -0x000032C0, -0x00002F98},
+      // Dance Central 3 (debug) / same nuiapi.lib build as JD2019. Anchored from
+      // NuiSkeletonGetNextFrame @ 829C2790 -> Open 829C9330, Get 829C86F0,
+      // Release 829C8A18. Without this the image-stream hooks aren't installed,
+      // so the color/depth NUI frame events are never signaled and the title
+      // freezes waiting on the camera stream (even with no body tracked).
+      {0x00006BA0, 0x00005F60, 0x00006288},
   };
   for (const auto& layout : kLayouts) {
     const uint32_t open = skeleton_getter + layout.open_offset;
@@ -3666,6 +3672,29 @@ bool Emulator::ExceptionCallback(Exception* ex) {
         return true;
       }
     }
+  }
+
+  // Null-page WRITE recovery. The null-read handler above only covers loads, so
+  // a STORE through a null pointer (e.g. DataArray::AddRef @0x82429D2C writing an
+  // incremented refcount through a null `this` — the gesture system dispatches a
+  // Kinect message whose DataArray is null) falls through to the Pause() below
+  // and freezes the whole emulator. Skip the offending store (all PPC ops are
+  // 4 bytes) and continue, mirroring the X360-like null-page behaviour.
+  if (ex->code() == Exception::Code::kAccessViolation &&
+      ex->access_violation_operation() ==
+          Exception::AccessViolationOperation::kWrite &&
+      ex->fault_address() < 0x10000u && guest_function) {
+    const uint32_t gpc =
+        guest_function->MapMachineCodeToGuestAddress(ex->pc());
+    static std::atomic<uint32_t> null_write_count{0};
+    const uint32_t n =
+        null_write_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || (n & (n - 1)) == 0) {
+      XELOGW("Guest null-page write #{} @ {:08X}: addr={:016X} -> skipped", n,
+             gpc, ex->fault_address());
+    }
+    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(gpc + 4));
+    return true;
   }
 
   // Within range. Pause the emulator and eat the exception.
