@@ -28,7 +28,7 @@ DEFINE_int32(xam_nui_initial_skeleton_wait_ms, 250,
              "startup before the background poller takes over. Use 0 to "
              "disable.",
              "Kernel");
-DEFINE_int32(xam_nui_skeleton_tracking_flags, 1,
+DEFINE_int32(xam_nui_skeleton_tracking_flags, 0,
              "Windows Kinect v1 SDK NuiSkeletonTrackingEnable flags. The "
-             "default enables NUI_SKELETON_TRACKING_FLAG_SUPPRESS_NO_FRAME_DATA.",
+             "default uses automatic tracking, matching the Xbox 360 NUI SDK.",
              "Kernel");
