@@ -8,10 +8,14 @@
  */
 
 #include <algorithm>
-#include <atomic>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <ranges>
+#include <thread>
 
 #include "xenia/emulator.h"
 
@@ -104,28 +108,23 @@ namespace xam {
 uint32_t GetEngagedNuiTrackingId();
 uint32_t GetNuiTrackedSkeletonCount();
 uint32_t GetNuiInjectionState();
-// Blocks for a host-tracked skeleton (used by the JD2019 scoring-recovery hook).
-uint32_t WaitForNuiTrackedSkeleton(uint32_t timeout_ms);
-// Published guest depth buffers for the JD2019 depth-refine / depth-getter hooks.
-uint32_t GetNuiDepthGuestAddress();
-uint32_t GetNuiDepth384GuestAddress();
-uint32_t GetNuiMini128GuestAddress();
 bool WriteNuiSkeletonFrameToGuest(uint32_t frame_ptr);
 bool WriteNuiSkeletonFrameToGuest(uint32_t frame_ptr, uint32_t wait_ms);
+uint32_t ConfigureNuiSkeletonTracking(uint32_t event_handle, uint32_t flags);
+uint32_t ConfigureNuiTrackedSkeletons(uint32_t tracking_ids_ptr);
+uint32_t ConfigureNuiFrameEndEvent(uint32_t event_handle, uint32_t flags);
 void SetNuiSkeletonFrameEvent(uint32_t event_handle);
 void ResetNuiSkeletonFrameEvent();
 void SetNuiImageFrameEvent(uint32_t event_handle);
-void ResetNuiImageFrameEvent();
 void SetNuiColorFrameEvent(uint32_t event_handle);
-void ResetNuiColorFrameEvent();
+void ResetNuiFrameEvent(uint32_t event_handle);
+void ResetNuiGuestEventRegistrations();
 uint32_t GetNuiImageFrameNodeGuestAddress();
-uint32_t GetNuiImageFrameNodeRawAddress();
-uint32_t GetNuiMiniDepthImageFrameNodeGuestAddress();
-uint32_t GetNuiMiniDepthImageFrameNodeRawAddress();
-uint32_t GetNuiDepthColorSpaceImageFrameNodeGuestAddress(uint32_t image_type);
-uint32_t GetNuiDepthColorSpaceImageFrameNodeRawAddress();
-uint32_t GetNuiColorImageFrameNodeGuestAddress();
-uint32_t GetNuiColorImageFrameNodeRawAddress();
+uint32_t GetNuiImageFrameNodeGuestAddress(uint32_t image_type,
+                                          uint32_t resolution);
+uint32_t GetNuiImageFrameNumberForType(uint32_t image_type);
+bool IsNuiImageFrameNodeGuestAddressForType(uint32_t frame,
+                                            uint32_t image_type);
 bool IsNuiImageTextureGuestAddress(uint32_t texture);
 bool LockNuiImageTextureToGuest(uint32_t texture, uint32_t level,
                                 uint32_t locked_rect, uint32_t rect,
@@ -136,203 +135,49 @@ bool LockNuiImageTextureToGuest(uint32_t texture, uint32_t level,
 namespace {
 constexpr uint32_t kNuiFaultingLoadWord = 0x80000000u;
 constexpr uint32_t kNuiFrameNoData = 0x83010001u;
-constexpr uint32_t kNuiEmulatedDepthStreamHandle = 0xD0010001u;
-constexpr uint32_t kNuiEmulatedColorStreamHandle = 0xD0010002u;
-constexpr uint32_t kNuiEmulatedMiniDepthStreamHandle = 0xD0010003u;
-constexpr uint32_t kNuiEmulatedDepthColorSpaceStreamHandle = 0xD0010004u;
+constexpr uint32_t kNuiEmulatedStreamHandleBase = 0xD0010000u;
+constexpr uint32_t kNuiEmulatedStreamCapacity = 32;
+constexpr uint32_t kNuiImageTypeDepthAndPlayerIndex = 0;
+constexpr uint32_t kNuiImageTypeColor = 1;
+constexpr uint32_t kNuiImageTypeColorYuv = 2;
+constexpr uint32_t kNuiImageTypeDepth = 3;
+constexpr uint32_t kNuiImageTypeDepthAndPlayerIndexInColorSpace = 4;
+constexpr uint32_t kNuiImageTypeDepthInColorSpace = 5;
+constexpr uint32_t kNuiImageTypeColorInDepthSpace = 6;
+constexpr uint32_t kNuiImageTypeDepthAndPlayerIndex80x60 = 7;
+constexpr uint32_t kNuiImageTypeDepth80x60 = 8;
+constexpr uint32_t kNuiImageResolution80x60 = 0;
+constexpr uint32_t kNuiImageResolution320x240 = 1;
+constexpr uint32_t kNuiImageResolution640x480 = 2;
+constexpr uint32_t kNuiImageStreamFlagSuppressNoFrameData = 0x00010000u;
+constexpr uint32_t kNuiImageStreamFrameLimitMaximum = 48;
+constexpr uint32_t kNuiMaximumWaitMilliseconds = 8000;
+constexpr uint32_t kNuiSkeletonFrameSize = 2736;
 
-// Just Dance 2019 KinectAdapter_x360 device-presence gate (title-specific).
-// Universal skeleton delivery (the injector below) already hands JD2019's own
-// adapter a tracked NUI_SKELETON_FRAME, but the engine reads its connected-Kinect
-// count from an internal field device[0x1660] that it only sets to 1 once a
-// skeleton read returns S_OK - while refusing to read a skeleton until the count
-// is non-zero (a chicken-and-egg wall). These three leaf device methods are
-// hooked only to report device-present / tracked / slot-0 when the host sensor
-// has a body, so the engine starts consuming the frames its own adapter then
-// populates. No skeleton joint data is written here - that stays universal.
-// Addresses are specific to the JD2019 build, hence the title gate below.
-constexpr uint32_t kJd2019GetSlotIndexFromDeviceId = 0x8279AAD0u;
-constexpr uint32_t kJd2019IsDeviceTracked = 0x8279AB00u;
-constexpr uint32_t kJd2019GetDeviceCount = 0x8269ED00u;
-constexpr uint32_t kJd2019GetSlotIndexResumePc = 0x8279AAF4u;
-constexpr uint32_t kJd2019IsDeviceTrackedResumePc = 0x8279AB24u;
-constexpr uint32_t kJd2019GetDeviceCountResumePc = 0x8269ED04u;
-constexpr uint32_t kJd2019NuiDeviceTableSlot = 0x82FDB6B8u;
-constexpr uint32_t kJd2019NuiDeviceTableTracked = 0x82FDB6C0u;
-constexpr uint32_t kJd2019NuiDeviceTableStride = 768u;
-constexpr uint32_t kJd2019DeviceCountFieldOffset = 0x1660u;
-
-// NuiInitialize internal step gates (diagnostic + faithful re-implementation of
-// the patched-out instruction). These log each init step's HRESULT so a run
-// shows exactly which step bails (returns negative) before the title decompresses
-// its NUI databases (the missing LDIDecompress). The init only proceeds if
-// step1/2/3 all return >= 0.
-constexpr uint32_t kJd2019NuiInitStep2Ret = 0x82B4C248u;  // mr r26,r3 (step2)
-constexpr uint32_t kJd2019NuiInitStep3Ret = 0x82B4C264u;  // mr r26,r3 (step3)
-constexpr uint32_t kJd2019NuiInitR26Check = 0x82B4C238u;  // blt 0x82B4C4FC
-constexpr uint32_t kJd2019NuiInitR26CheckTaken = 0x82B4C4FCu;  // error exit
-constexpr uint32_t kJd2019NuiInitR26CheckFall = 0x82B4C23Cu;   // continue
-constexpr uint32_t kJd2019NuiInitR21Gate = 0x82B4C240u;        // beq 0x82B4C278
-constexpr uint32_t kJd2019NuiInitR21GateTaken = 0x82B4C278u;   // skip step2/3
-constexpr uint32_t kJd2019NuiInitR21GateFall = 0x82B4C244u;    // run step2
-
-// --- JD2019 GPU/silhouette/camera/adapter/depth/engage instrumentation -------
-// Ported verbatim (addresses + semantics) from the working fork. These drive the
-// hand-cursor, depth-refinement, silhouette and camera-init paths. See the
-// matching ExceptionCallback handlers below for the per-address behaviour.
-
-// Engagement getter 0x8269F0F0 (per-bone hand-cursor / intent-to-play). Patch the
-// instruction after the prologue (`mr r3,r5`); emulate it and run normally.
-constexpr uint32_t kJd2019EngagePatch = 0x8269F104u;
-constexpr uint32_t kJd2019EngageReplaceResume = 0x8269F184u;  // mr r3,r31; epilog
-constexpr uint32_t kJd2019EngageNormalResume = 0x8269F108u;   // next instruction
-
-// Adapter per-frame cursor-basis force (updater 0x82D6DAE0). r28 = device after
-// `mr r28,r3`; force device+0x120 and device+0x3190 to a valid mirror quaternion
-// so the basis can't decay to a NaN matrix. Patched instr is `li r23,673`.
-constexpr uint32_t kJd2019AdapterBasisForce = 0x82D6DB04u;   // li r23,673
-constexpr uint32_t kJd2019AdapterBasisResume = 0x82D6DB08u;  // next instruction
-
-// Depth-image hand-refinement consumer entry (0x826B6548 = `std r31,-8(r1)`). At
-// entry r4 = the 320x240 depth buffer (null in Xenia); inject our guest depth.
-constexpr uint32_t kJd2019DepthRefineEntry = 0x826B6548u;
-constexpr uint32_t kJd2019DepthRefineEntryInstr = 0xFBE1FFF8u;  // std r31,-8(r1)
-constexpr uint32_t kJd2019DepthRefineResume = 0x826B654Cu;      // entry + 4
-
-// Depth-buffer getter wrapper 0x8270E448: at 0x8270E480 `lwz r3,84(r1)` reads the
-// 320x240 buffer (return value). Emulate the load; optionally hand back depth.
-constexpr uint32_t kJd2019DepthGetterRead = 0x8270E480u;    // lwz r3,84(r1)
-constexpr uint32_t kJd2019DepthGetterResume = 0x8270E484u;  // next instruction
-
-// Silhouette TextureDyn cache: registerBuffer 0x826B91C0 / getBufferStatus
-// 0x826B8C28. Cache base = device + 0x32D0 + slot*16. Both begin `mflr r12`.
-constexpr uint32_t kJd2019BufRegister = 0x826B91C0u;
-constexpr uint32_t kJd2019BufStatus = 0x826B8C28u;
-constexpr uint32_t kJd2019BufCacheBase = 0x32D0u;  // device + this + slot*16
-// Instruction after `bl 0x82B439B8` inside registerBuffer; r3 = creator HRESULT.
-constexpr uint32_t kJd2019BufCreatorRet = 0x826B9264u;  // lis r9,0x8000
-constexpr uint32_t kJd2019GfxGlobalA = 0x82FE318Cu;  // ->0x8007048F gate
-constexpr uint32_t kJd2019GfxGlobalB = 0x82FE5A98u;  // ->0x83010005 gate
-constexpr uint32_t kJd2019GfxGlobalC = 0x82FF1C84u;  // ->0x83010005 gate
-
-// Silhouette RENDER fn (KinectAdapter, 0x82D6DE20). Read-only gate probe.
-constexpr uint32_t kJd2019SilhouetteRender = 0x82D6DE20u;
-
-// gfxC committer 0x82B521F0 (r3=gfxC, r4=device+0x100 skeleton frame). Probe.
-constexpr uint32_t kJd2019Committer = 0x82B521F0u;
-
-// texCreate 0x82B4FFE8: `stw r3,0x28(r31)` at 0x82B501DC stores the silhouette
-// TextureDyn handle. Probe + emulate the store.
-constexpr uint32_t kJd2019TexDynStore = 0x82B501DCu;
-
-// Texture-handle RESOLVER 0x82B4EF10(r3=base, r4=req). Probe the pool handles;
-// force the per-entry ready flag so the real pool handle is returned.
-constexpr uint32_t kJd2019TexResolve = 0x82B4EF10u;
-
-// Silhouette gate FORCE: the creator's gfxA read `lwz r10,0x7C(r11)` at
-// 0x82B439DC (r11=0x82FE3110). Emulate + floor non-zero to pass the gate.
-constexpr uint32_t kJd2019CreatorGfxARead = 0x82B439DCu;  // lwz r10,0x7C(r11)
-
-// Camera-init gate in the guest NUI init (0x82B4C044): `blt cr6,0x82B4C56C` at
-// 0x82B4C544 skips nuiGfxInit when r26 < 0. Re-implement + force fall-through.
-constexpr uint32_t kJd2019NuiInitCamGate = 0x82B4C544u;       // blt cr6,..56C
-constexpr uint32_t kJd2019NuiInitCamGateRun = 0x82B4C548u;    // fall: run nuiGfxInit
-constexpr uint32_t kJd2019NuiInitCamGateSkip = 0x82B4C56Cu;   // taken: skip
-
-// Inside nuiGfxInit (0x82B49258): `lwz r10,-0x6AE4(r11)` (r11=0x82FC0000) loads
-// the first call target. Emulate + log to confirm nuiGfxInit ran.
-constexpr uint32_t kJd2019NuiGfxFirstCallLoad = 0x82B49280u;  // lwz r10,-6AE4(r11)
-
-// nuiGfxInit device-count read 0x82B4929C (`lwz r11,0x54(r1)`). Trace only.
-constexpr uint32_t kJd2019NuiGfxCountRead = 0x82B4929Cu;     // lwz r11,0x54(r1)
-constexpr uint32_t kJd2019NuiGfxCountForce = 4u;
-// Camera producer thread (NuipThreadRoutine 0x82B4B3A8) calls nuiGfxInit(arg=1)
-// at 0x82B4B410; trace the `li r3,1` at 0x82B4B40C.
-constexpr uint32_t kJd2019CamThreadGfxInit = 0x82B4B40Cu;    // li r3,1
-// After the dispatcher's KeWaitForMultipleObjects: `slwi r11,r3,2` at 0x82B4B590.
-constexpr uint32_t kJd2019CamWaitRet = 0x82B4B590u;          // slwi r11,r3,2
-// nuiGfxInit full body: `blt cr6,0x82B494C4` at 0x82B494A0 after the camera depth
-// GPU resource create (`bl 0x82B45D70`, r3=2). Re-implement the branch + log.
-constexpr uint32_t kJd2019NuiGfxResCreateChk = 0x82B494A0u;  // blt cr6,0x82B494C4
-constexpr uint32_t kJd2019NuiGfxResCreateOk = 0x82B494A4u;   // continue
-constexpr uint32_t kJd2019NuiGfxResCreateBail = 0x82B494C4u; // bail
-
-// nuiGfxInit full-body bail probes: the 4 branches that abort camera init before
-// the depth-resource create. reg/eq_zero/bail/fall:
-struct Jd2019BailProbe {
-  uint32_t pc;
-  uint8_t reg;        // context->r[] index holding the tested value
-  bool bail_if_zero;  // true: bail when reg==0 (beq); false: bail when (int32)reg<0 (blt)
-  uint32_t bail_pc;
-  uint32_t fall_pc;
-  const char* name;
-};
-constexpr Jd2019BailProbe kJd2019BailProbes[] = {
-    {0x82B49310u, 29, false, 0x82B494D4u, 0x82B49314u, "subinit1@0x82B45798"},
-    {0x82B4931Cu, 3, false, 0x82B494D4u, 0x82B49320u, "subinit2@0x82B49118"},
-    {0x82B49340u, 3, false, 0x82B494C4u, 0x82B49344u, "subinit3@0x82B45658"},
-    {0x82B4934Cu, 11, true, 0x82B494C4u, 0x82B49350u, "gate[0x82FE3110+0x450]"},
-};
-constexpr size_t kJd2019BailProbeCount =
-    sizeof(kJd2019BailProbes) / sizeof(kJd2019BailProbes[0]);
-
-// NuiImageStreamOpen feature gate at 0x82B402BC (NOT installed; kept for ref).
-constexpr uint32_t kJd2019ImgOpenFeatGate = 0x82B402BCu;     // bne cr6,0x82B402D0
-constexpr uint32_t kJd2019ImgOpenFeatPass = 0x82B402D0u;     // proceed
-constexpr uint32_t kJd2019ImgOpenFeatFail = 0x82B402C0u;     // return error
-constexpr uint32_t kJd2019NuiFeatureMask = 0x82FE3110u;      // [+0]=feature bits
-
-// Recognition-path KinectAdapter_x360 device methods we TRACE (log on entry, then
-// run normally). All begin with `mfspr r12,lr` (or a lis); emulate + resume at +4.
-struct Jd2019TraceMethod {
-  uint32_t address;
-  const char* name;
-  // Original first instruction, emulated on the fault before resuming at +4.
-  // Supported: mfspr r12,lr (0x7D8802A6) and addis/lis rD,rA,imm (opcode 15).
-  uint32_t first_instr;
-};
-constexpr Jd2019TraceMethod kJd2019TraceMethods[] = {
-    {0x8269EC00u, "getConnectedCount", 0x7D8802A6u},
-    {0x82B4AA70u, "nuiInit_firstCall", 0x7D8802A6u},   // 0x82B4BFF4
-    {0x82B4B3A8u, "NUISP_thread_entry", 0x7D8802A6u},  // ExCreateThread spawns
-    {0x82B47008u, "nuiInit_A", 0x7D8802A6u},           // 0x82B4C0B0
-    {0x82B8C970u, "nuiInitStep1", 0x7D8802A6u},        // 0x82B4C204
-    {0x82B3F8C0u, "skelCand_82B3F8C0", 0x3FA08301u},   // lis r29,0x8301
-    {0x82B46E04u, "skelCand_82B46E04", 0x3D608301u},   // lis r11,0x8301
-    {0x82BC3E48u, "skelCand_82BC3E48", 0x3D608301u},   // lis r11,0x8301
-    {0x82BC4E08u, "skelCand_82BC4E08", 0x3D408301u},   // lis r10,0x8301
-    {0x82C1C7F8u, "skelCand_82C1C7F8", 0x3D608301u},   // lis r11,0x8301
-    {0x82B45900u, "camPollBegin", 0x7D8802A6u},
-    {0x82B49590u, "depthFetch_1004", 0x7D8802A6u},
-    {0x82B45BC8u, "camProcFinish", 0x7D8802A6u},
-};
-constexpr size_t kJd2019TraceMethodCount =
-    sizeof(kJd2019TraceMethods) / sizeof(kJd2019TraceMethods[0]);
-
-bool IsJustDance2019TitleId(uint32_t title_id) {
-  switch (title_id) {
-    case 0x555308D9:
-    case 0x555308D7:
-    case 0x555308D5:
-    case 0x555308CD:
-    case 0x555308C1:
-    case 0x55530888:
-    case 0x555308B5:
-    case 0x555308D3:
-      return true;
-    default:
-      return false;
-  }
-}
-
-std::atomic<bool> g_jd2019_nui_probes_installed{false};
+std::atomic<uint32_t> g_nui_next_stream_slot{0};
+std::array<std::atomic<uint32_t>, kNuiEmulatedStreamCapacity>
+    g_nui_stream_handles{};
+std::array<std::atomic<uint32_t>, kNuiEmulatedStreamCapacity>
+    g_nui_stream_image_types{};
+std::array<std::atomic<uint32_t>, kNuiEmulatedStreamCapacity>
+    g_nui_stream_resolutions{};
+std::array<std::atomic<uint32_t>, kNuiEmulatedStreamCapacity>
+    g_nui_stream_frame_flags{};
+std::array<std::atomic<uint32_t>, kNuiEmulatedStreamCapacity>
+    g_nui_stream_frame_limits{};
+std::array<std::atomic<uint32_t>, kNuiEmulatedStreamCapacity>
+    g_nui_stream_events{};
+std::array<std::atomic<uint32_t>, kNuiEmulatedStreamCapacity>
+    g_nui_stream_last_frame_numbers{};
 
 std::atomic<uint32_t> g_nui_skeleton_get_next_frame_hook{0};
 std::atomic<uint32_t> g_nui_skeleton_tracking_enable_hook{0};
+std::atomic<uint32_t> g_nui_skeleton_set_tracked_hook{0};
+std::atomic<uint32_t> g_nui_set_frame_end_event_hook{0};
 std::atomic<uint32_t> g_nui_image_stream_open_hook{0};
 std::atomic<uint32_t> g_nui_image_stream_get_next_frame_hook{0};
 std::atomic<uint32_t> g_nui_image_stream_release_frame_hook{0};
-constexpr size_t kNuiTextureRouteCapacity = 8;
+constexpr size_t kNuiTextureRouteCapacity = 64;
 std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
     g_nui_d3d_texture_lock_calls{};
 std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
@@ -343,6 +188,9 @@ std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
     g_nui_d3d_texture_unlock_targets{};
 
 bool NuiScanRangeReadable(Memory* memory, uint32_t address, uint32_t size) {
+  if (!memory || !size || address > UINT32_MAX - (size - 1)) {
+    return false;
+  }
   auto* heap = memory->LookupHeap(address);
   if (!heap || heap != memory->LookupHeap(address + size - 1)) {
     return false;
@@ -351,6 +199,19 @@ bool NuiScanRangeReadable(Memory* memory, uint32_t address, uint32_t size) {
   return access == xe::memory::PageAccess::kReadOnly ||
          access == xe::memory::PageAccess::kReadWrite ||
          access == xe::memory::PageAccess::kExecuteReadOnly ||
+         access == xe::memory::PageAccess::kExecuteReadWrite;
+}
+
+bool NuiScanRangeWritable(Memory* memory, uint32_t address, uint32_t size) {
+  if (!memory || !address || !size || address > UINT32_MAX - (size - 1)) {
+    return false;
+  }
+  auto* heap = memory->LookupHeap(address);
+  if (!heap || heap != memory->LookupHeap(address + size - 1)) {
+    return false;
+  }
+  const auto access = heap->QueryRangeAccess(address, address + size - 1);
+  return access == xe::memory::PageAccess::kReadWrite ||
          access == xe::memory::PageAccess::kExecuteReadWrite;
 }
 
@@ -376,10 +237,9 @@ bool NuiReadInstr(Memory* memory, uint32_t address, uint32_t* out) {
   return true;
 }
 
-// Locates NuiSkeletonGetNextFrame inside the statically-linked nuiapi.lib of any
-// title, independent of XDK version. Older titles (e.g. Dance Central 2010) were
-// built with a different XDK than newer ones, so the compiled stack-frame size
-// and prologue layout shift and a fixed-offset byte signature fails to match.
+// Locates NuiSkeletonGetNextFrame inside the statically-linked nuiapi.lib,
+// independent of title and XDK version. Stack-frame sizes and prologue layouts
+// vary between XDK builds, so fixed-offset byte signatures are insufficient.
 //
 // Instead of matching exact offsets we anchor on the function's parameter
 // null-check, whose shape is stable across every XDK because it comes straight
@@ -483,9 +343,8 @@ uint32_t FindNuiSkeletonGetNextFrame(Memory* memory) {
       }
 
       // Many functions validate a pointer parameter and early-return
-      // E_INVALIDARG, so the prologue match above is not enough on its own (e.g.
-      // Dance Central 2010 has two such functions immediately before the real
-      // getter). Confirm this is really NuiSkeletonGetNextFrame by the unique
+      // E_INVALIDARG, so the prologue match above is not enough on its own.
+      // Confirm this is really NuiSkeletonGetNextFrame by the unique
       // dwMillisecondsToWait clamp `cmplwi r3,0x1F40` (8000ms) that only this
       // function's timeout logic contains - verified to appear exactly once in
       // the title image, and present across XDK versions.
@@ -637,6 +496,122 @@ bool NuiLooksLikeFunctionEntry(Memory* memory, uint32_t entry) {
   return NuiBytesMatch(memory, entry, kEntry, sizeof(kEntry));
 }
 
+bool NuiFunctionContainsSequence(Memory* memory, uint32_t entry,
+                                 const uint32_t* sequence,
+                                 size_t sequence_length,
+                                 uint32_t maximum_size = 0x500u) {
+  constexpr uint32_t kMflrR12 = 0x7D8802A6u;
+  if (!memory || !entry || !sequence || !sequence_length) {
+    return false;
+  }
+  for (uint32_t offset = 4; offset < maximum_size; offset += 4) {
+    uint32_t word = 0;
+    if (!NuiReadInstr(memory, entry + offset, &word)) {
+      return false;
+    }
+    if (word == kMflrR12) {
+      return false;
+    }
+    if (word != sequence[0]) {
+      continue;
+    }
+    bool matches = true;
+    for (size_t i = 1; i < sequence_length; ++i) {
+      uint32_t next = 0;
+      if (!NuiReadInstr(memory,
+                        entry + offset + static_cast<uint32_t>(i * 4),
+                        &next) ||
+          next != sequence[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint32_t FindNuiSkeletonSetTrackedSkeletons(Memory* memory) {
+  static constexpr uint32_t kInvalidArg[] = {0x3C608007u, 0x60630057u};
+  static constexpr uint32_t kStreamNotEnabled[] = {0x3C608301u, 0x60630002u};
+  static constexpr uint32_t kFeatureNotInitialized[] = {0x3C608301u,
+                                                         0x60630005u};
+  constexpr uint32_t kMflrR12 = 0x7D8802A6u;
+  constexpr uint32_t kScanBase = 0x82000000u;
+  constexpr uint32_t kScanEnd = 0x83000000u;
+  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+    if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
+      continue;
+    }
+    const auto* base = memory->TranslateVirtual<const uint8_t*>(page);
+    if (!base) {
+      continue;
+    }
+    for (uint32_t offset = 0; offset < 0x1000u; offset += 4) {
+      if (xe::load_and_swap<uint32_t>(base + offset) != kMflrR12) {
+        continue;
+      }
+      const uint32_t address = page + offset;
+      if (NuiFunctionContainsSequence(memory, address, kInvalidArg,
+                                      std::size(kInvalidArg)) &&
+          NuiFunctionContainsSequence(memory, address, kStreamNotEnabled,
+                                      std::size(kStreamNotEnabled)) &&
+          NuiFunctionContainsSequence(memory, address, kFeatureNotInitialized,
+                                      std::size(kFeatureNotInitialized))) {
+        XELOGI("NUI NuiSkeletonSetTrackedSkeletons found at {:08X}", address);
+        return address;
+      }
+    }
+  }
+  return 0;
+}
+
+uint32_t FindNuiSetFrameEndEvent(Memory* memory) {
+  static constexpr uint32_t kInvalidArg[] = {0x3C608007u, 0x60630057u};
+  static constexpr uint32_t kFlagsMask = 0x57CB07FEu;
+  constexpr uint32_t kMflrR12 = 0x7D8802A6u;
+  constexpr uint32_t kSync = 0x7C0004ACu;
+  constexpr uint32_t kScanBase = 0x82000000u;
+  constexpr uint32_t kScanEnd = 0x83000000u;
+  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+    if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
+      continue;
+    }
+    const auto* base = memory->TranslateVirtual<const uint8_t*>(page);
+    if (!base) {
+      continue;
+    }
+    for (uint32_t page_offset = 0; page_offset < 0x1000u; page_offset += 4) {
+      if (xe::load_and_swap<uint32_t>(base + page_offset) != kMflrR12) {
+        continue;
+      }
+      const uint32_t address = page + page_offset;
+      if (!NuiFunctionContainsSequence(memory, address, kInvalidArg,
+                                       std::size(kInvalidArg), 0x200u) ||
+          !NuiFunctionContainsSequence(memory, address, &kFlagsMask, 1,
+                                       0x200u)) {
+        continue;
+      }
+      uint32_t sync_count = 0;
+      for (uint32_t offset = 4; offset < 0x200u; offset += 4) {
+        uint32_t word = 0;
+        if (!NuiReadInstr(memory, address + offset, &word) ||
+            word == kMflrR12) {
+          break;
+        }
+        sync_count += word == kSync ? 1u : 0u;
+      }
+      if (sync_count >= 2) {
+        XELOGI("NUI NuiSetFrameEndEvent found at {:08X}", address);
+        return address;
+      }
+    }
+  }
+  return 0;
+}
+
 bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
                               uint32_t* open_out, uint32_t* get_out,
                               uint32_t* release_out) {
@@ -656,11 +631,7 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
   static constexpr NuiImageLayout kLayouts[] = {
       {0x00010450, 0x0000F8B0, 0x0000FBD8},
       {-0x00002680, -0x000032C0, -0x00002F98},
-      // Dance Central 3 (debug) / same nuiapi.lib build as JD2019. Anchored from
-      // NuiSkeletonGetNextFrame @ 829C2790 -> Open 829C9330, Get 829C86F0,
-      // Release 829C8A18. Without this the image-stream hooks aren't installed,
-      // so the color/depth NUI frame events are never signaled and the title
-      // freezes waiting on the camera stream (even with no body tracked).
+      // Additional debug nuiapi.lib layout.
       {0x00006BA0, 0x00005F60, 0x00006288},
   };
   for (const auto& layout : kLayouts) {
@@ -772,19 +743,74 @@ void FindAndPatchNuiD3DTextureRoutes(Memory* memory, uint32_t consumer) {
     auto& targets = sets_locked_rect ? g_nui_d3d_texture_lock_targets
                                      : g_nui_d3d_texture_unlock_targets;
     size_t& count = sets_locked_rect ? lock_count : unlock_count;
-    if (count >= kNuiTextureRouteCapacity) {
+    size_t route_index = kNuiTextureRouteCapacity;
+    for (size_t route = 0; route < calls.size(); ++route) {
+      const uint32_t existing = calls[route].load(std::memory_order_relaxed);
+      if (existing == call_address) {
+        route_index = kNuiTextureRouteCapacity;
+        break;
+      }
+      if (!existing && route_index == kNuiTextureRouteCapacity) {
+        route_index = route;
+      }
+    }
+    if (route_index == kNuiTextureRouteCapacity) {
       continue;
     }
     const char* what = sets_locked_rect ? "static D3DTexture_LockRect call"
                                         : "static D3DTexture_UnlockRect call";
     if (PatchNuiCallSite(memory, call_address, target, what)) {
-      targets[count].store(target, std::memory_order_relaxed);
-      calls[count].store(call_address, std::memory_order_relaxed);
+      targets[route_index].store(target, std::memory_order_relaxed);
+      calls[route_index].store(call_address, std::memory_order_relaxed);
       ++count;
     }
   }
   XELOGI("NUI texture routes installed: lock={} unlock={}", lock_count,
          unlock_count);
+}
+
+void FindAndPatchStaticNuiD3DTextureRoutes(Memory* memory,
+                                           uint32_t image_getter) {
+  if (!memory || !image_getter) {
+    return;
+  }
+  constexpr uint32_t kScanBase = 0x82000000u;
+  constexpr uint32_t kScanEnd = 0x83000000u;
+  std::array<uint32_t, kNuiTextureRouteCapacity> consumers{};
+  size_t consumer_count = 0;
+  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+    if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
+      continue;
+    }
+    for (uint32_t offset = 0; offset < 0x1000u; offset += 4) {
+      const uint32_t call_address = page + offset;
+      uint32_t instruction = 0;
+      if (!NuiReadInstr(memory, call_address, &instruction) ||
+          NuiDirectBranchTarget(call_address, instruction) != image_getter) {
+        continue;
+      }
+      for (uint32_t next = 1; next <= 32; ++next) {
+        const uint32_t next_address = call_address + next * sizeof(uint32_t);
+        uint32_t next_instruction = 0;
+        if (!NuiReadInstr(memory, next_address, &next_instruction)) {
+          break;
+        }
+        const uint32_t consumer =
+            NuiDirectBranchTarget(next_address, next_instruction);
+        if (!consumer) {
+          continue;
+        }
+        if (std::find(consumers.begin(), consumers.begin() + consumer_count,
+                      consumer) == consumers.begin() + consumer_count &&
+            consumer_count < consumers.size()) {
+          consumers[consumer_count++] = consumer;
+          FindAndPatchNuiD3DTextureRoutes(memory, consumer);
+        }
+        break;
+      }
+    }
+  }
+  XELOGI("NUI static image consumers discovered: {}", consumer_count);
 }
 
 bool FindNuiTextureRoute(
@@ -831,10 +857,37 @@ bool PatchNuiCallSite(Memory* memory, uint32_t call_site, uint32_t target,
 }
 
 void InstallNuiSkeletonInjector(Memory* memory) {
-  if (!memory ||
-      g_nui_skeleton_get_next_frame_hook.load(std::memory_order_relaxed)) {
+  if (!memory) {
     return;
   }
+  g_nui_skeleton_get_next_frame_hook.store(0, std::memory_order_relaxed);
+  g_nui_skeleton_tracking_enable_hook.store(0, std::memory_order_relaxed);
+  g_nui_skeleton_set_tracked_hook.store(0, std::memory_order_relaxed);
+  g_nui_set_frame_end_event_hook.store(0, std::memory_order_relaxed);
+  g_nui_image_stream_open_hook.store(0, std::memory_order_relaxed);
+  g_nui_image_stream_get_next_frame_hook.store(0, std::memory_order_relaxed);
+  g_nui_image_stream_release_frame_hook.store(0, std::memory_order_relaxed);
+  g_nui_next_stream_slot.store(0, std::memory_order_relaxed);
+  kernel::xam::ResetNuiGuestEventRegistrations();
+  for (auto& handle : g_nui_stream_handles) {
+    handle.store(0, std::memory_order_relaxed);
+  }
+  for (auto& frame_number : g_nui_stream_last_frame_numbers) {
+    frame_number.store(0, std::memory_order_relaxed);
+  }
+  for (auto& call : g_nui_d3d_texture_lock_calls) {
+    call.store(0, std::memory_order_relaxed);
+  }
+  for (auto& target : g_nui_d3d_texture_lock_targets) {
+    target.store(0, std::memory_order_relaxed);
+  }
+  for (auto& call : g_nui_d3d_texture_unlock_calls) {
+    call.store(0, std::memory_order_relaxed);
+  }
+  for (auto& target : g_nui_d3d_texture_unlock_targets) {
+    target.store(0, std::memory_order_relaxed);
+  }
+
   const uint32_t getter = FindNuiSkeletonGetNextFrame(memory);
   if (!getter) {
     XELOGW("NUI skeleton injector: NuiSkeletonGetNextFrame signature not found");
@@ -859,6 +912,7 @@ void InstallNuiSkeletonInjector(Memory* memory) {
                           "image stream getter (NuiImageStreamGetNextFrame)")) {
       g_nui_image_stream_get_next_frame_hook.store(
           image_get, std::memory_order_relaxed);
+      FindAndPatchStaticNuiD3DTextureRoutes(memory, image_get);
     }
     if (PatchNuiHookEntry(memory, image_release,
                           "image stream release (NuiImageStreamReleaseFrame)")) {
@@ -879,86 +933,135 @@ void InstallNuiSkeletonInjector(Memory* memory) {
     g_nui_skeleton_tracking_enable_hook.store(tracking_enable,
                                               std::memory_order_relaxed);
   }
+
+  const uint32_t set_tracked = FindNuiSkeletonSetTrackedSkeletons(memory);
+  if (!set_tracked) {
+    XELOGW("NUI NuiSkeletonSetTrackedSkeletons signature not found");
+  } else if (PatchNuiHookEntry(memory, set_tracked,
+                               "title skeleton selection")) {
+    g_nui_skeleton_set_tracked_hook.store(set_tracked,
+                                          std::memory_order_relaxed);
+  }
+
+  const uint32_t frame_end_event = FindNuiSetFrameEndEvent(memory);
+  if (!frame_end_event) {
+    XELOGW("NUI NuiSetFrameEndEvent signature not found");
+  } else if (PatchNuiHookEntry(memory, frame_end_event,
+                               "frame-end event capture")) {
+    g_nui_set_frame_end_event_hook.store(frame_end_event,
+                                         std::memory_order_relaxed);
+  }
 }
 
-// Patches the first instruction of JD2019's three KinectAdapter_x360 device
-// leaf-methods with a faulting load. The guest-exception handler reproduces each
-// method's real result, then reports device-present/tracked/slot-0 while the host
-// sensor has a body (see the constants block above). Only called for JD2019.
-void InstallJustDance2019NuiProbes(Memory* memory) {
-  if (!memory || g_jd2019_nui_probes_installed.exchange(
-                     true, std::memory_order_relaxed)) {
-    return;
+bool NuiIsColorImageType(uint32_t image_type) {
+  return image_type == kNuiImageTypeColor ||
+         image_type == kNuiImageTypeColorYuv ||
+         image_type == kNuiImageTypeColorInDepthSpace;
+}
+
+bool NuiIsSupportedImageStream(uint32_t image_type, uint32_t resolution) {
+  switch (image_type) {
+    case kNuiImageTypeDepthAndPlayerIndex:
+    case kNuiImageTypeDepth:
+    case kNuiImageTypeDepthAndPlayerIndexInColorSpace:
+    case kNuiImageTypeDepthInColorSpace:
+      return resolution == kNuiImageResolution320x240;
+    case kNuiImageTypeColor:
+    case kNuiImageTypeColorYuv:
+    case kNuiImageTypeColorInDepthSpace:
+      return resolution == kNuiImageResolution640x480;
+    case kNuiImageTypeDepthAndPlayerIndex80x60:
+    case kNuiImageTypeDepth80x60:
+      return resolution == kNuiImageResolution80x60;
+    default:
+      return false;
   }
-  auto patch_faulting_load = [memory](uint32_t address, const char* kind) {
-    auto* heap = memory->LookupHeap(address);
-    if (!heap) {
-      XELOGW("JD2019 NUI {}: no heap for {:08X}; skipped", kind, address);
-      return;
+}
+
+uint32_t NuiRegisterEmulatedImageStream(uint32_t image_type,
+                                        uint32_t resolution,
+                                        uint32_t frame_flags,
+                                        uint32_t frame_limit,
+                                        uint32_t event_handle) {
+  const uint32_t sequence =
+      g_nui_next_stream_slot.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t slot = sequence % kNuiEmulatedStreamCapacity;
+  const uint32_t generation = (sequence % 0xFFFFu) + 1;
+  const uint32_t handle = kNuiEmulatedStreamHandleBase | generation;
+  g_nui_stream_image_types[slot].store(image_type, std::memory_order_relaxed);
+  g_nui_stream_resolutions[slot].store(resolution, std::memory_order_relaxed);
+  g_nui_stream_frame_flags[slot].store(frame_flags, std::memory_order_relaxed);
+  g_nui_stream_frame_limits[slot].store(frame_limit, std::memory_order_relaxed);
+  g_nui_stream_events[slot].store(event_handle, std::memory_order_relaxed);
+  g_nui_stream_last_frame_numbers[slot].store(0, std::memory_order_relaxed);
+  g_nui_stream_handles[slot].store(handle, std::memory_order_release);
+  return handle;
+}
+
+bool NuiLookupEmulatedImageStream(uint32_t handle, uint32_t* image_type,
+                                  uint32_t* resolution,
+                                  uint32_t* event_handle) {
+  if ((handle & 0xFFFF0000u) != kNuiEmulatedStreamHandleBase) {
+    return false;
+  }
+  for (uint32_t i = 0; i < kNuiEmulatedStreamCapacity; ++i) {
+    if (g_nui_stream_handles[i].load(std::memory_order_acquire) != handle) {
+      continue;
     }
-    const uint32_t page_size = heap->page_size();
-    const uint32_t page = address & ~(page_size - 1);
-    if (!heap->Protect(page, page_size,
-                       kMemoryProtectRead | kMemoryProtectWrite)) {
-      XELOGW("JD2019 NUI {}: cannot make {:08X} writable; skipped", kind,
-             address);
-      return;
+    if (image_type) {
+      *image_type =
+          g_nui_stream_image_types[i].load(std::memory_order_relaxed);
     }
-    auto* code = memory->TranslateVirtual<uint8_t*>(address);
-    const uint32_t original = xe::load_and_swap<uint32_t>(code);
-    xe::store_and_swap<uint32_t>(code, kNuiFaultingLoadWord);
-    heap->Protect(page, page_size, kMemoryProtectRead);
-    XELOGW("JD2019 NUI {} installed at {:08X} (original instruction {:08X})",
-           kind, address, original);
+    if (resolution) {
+      *resolution =
+          g_nui_stream_resolutions[i].load(std::memory_order_relaxed);
+    }
+    if (event_handle) {
+      *event_handle = g_nui_stream_events[i].load(std::memory_order_relaxed);
+    }
+    return true;
+  }
+  return false;
+}
+
+bool NuiConsumeEmulatedImageFrame(uint32_t handle, uint32_t frame_number) {
+  if (!frame_number) {
+    return false;
+  }
+  for (uint32_t i = 0; i < kNuiEmulatedStreamCapacity; ++i) {
+    if (g_nui_stream_handles[i].load(std::memory_order_acquire) != handle) {
+      continue;
+    }
+    return g_nui_stream_last_frame_numbers[i].exchange(
+               frame_number, std::memory_order_acq_rel) != frame_number;
+  }
+  return false;
+}
+
+bool NuiWaitForEmulatedImageFrame(uint32_t handle, uint32_t image_type,
+                                  uint32_t wait_ms) {
+  const auto try_consume = [handle, image_type]() {
+    return NuiConsumeEmulatedImageFrame(
+        handle, kernel::xam::GetNuiImageFrameNumberForType(image_type));
   };
-  patch_faulting_load(kJd2019GetSlotIndexFromDeviceId,
-                      "getSlotIndexFromDeviceId");
-  patch_faulting_load(kJd2019IsDeviceTracked, "isDeviceTracked");
-  patch_faulting_load(kJd2019GetDeviceCount, "getDeviceCount");
-  patch_faulting_load(kJd2019NuiInitStep2Ret, "initStep2-ret");
-  patch_faulting_load(kJd2019NuiInitStep3Ret, "initStep3-ret");
-  patch_faulting_load(kJd2019NuiInitR26Check, "initR26-check");
-  patch_faulting_load(kJd2019NuiInitR21Gate, "initR21-gate");
+  if (try_consume()) {
+    return true;
+  }
+  if (wait_ms == 0) {
+    return false;
+  }
 
-  // --- Ported from the working fork: GPU/silhouette/camera/adapter/depth hooks.
-  // Engagement getter replace-hook (resume after emulating `mr r3,r5`).
-  patch_faulting_load(kJd2019EngagePatch, "engage-hook");
-  // Force a valid cursor-basis quaternion every frame (game zeroes its input
-  // under Xenia, decaying the basis into a NaN matrix -> NaN cursor).
-  patch_faulting_load(kJd2019AdapterBasisForce, "basis-force");
-  // Entry hook on the depth-refinement consumer: inject our real depth buffer.
-  patch_faulting_load(kJd2019DepthRefineEntry, "depth-refine");
-  // Hook the depth-buffer getter's result read.
-  patch_faulting_load(kJd2019DepthGetterRead, "depth-getter");
-  // SILHOUETTE PIPELINE HOOKS DISABLED: the proven-working build (xenia_JD2019.log)
-  // does NOT drive the silhouette at all (gate-force/CREATOR-RET never fire) and
-  // works fine. Forcing gfxA=1 (creator-gfxA-force) turns the silhouette path ON,
-  // the title then tries to create the silhouette texture, the creator fails
-  // (hr=83010008, no real depth segmentation), and the title LOOPS forever waiting
-  // for the gfxC stream to reach state=2 -> freeze. Leaving these unpatched runs
-  // the title's own code, exactly like the working build.
-  // patch_faulting_load(kJd2019BufRegister, "buf-register");
-  // patch_faulting_load(kJd2019BufStatus, "buf-status");
-  // patch_faulting_load(kJd2019BufCreatorRet, "buf-creator-ret");
-  // patch_faulting_load(kJd2019SilhouetteRender, "silhouette-render");
-  // patch_faulting_load(kJd2019Committer, "committer");
-  // patch_faulting_load(kJd2019TexDynStore, "texdyn-store");
-  // patch_faulting_load(kJd2019TexResolve, "tex-resolve");
-  // patch_faulting_load(kJd2019CreatorGfxARead, "creator-gfxA-force");
-  patch_faulting_load(kJd2019NuiInitCamGate, "nuiInit-cam-gate-force");
-  patch_faulting_load(kJd2019NuiGfxFirstCallLoad, "nuiGfx-firstcall-load");
-  patch_faulting_load(kJd2019NuiGfxCountRead, "nuiGfx-count-read");
-  patch_faulting_load(kJd2019CamThreadGfxInit, "camthread-gfxinit-trace");
-  patch_faulting_load(kJd2019CamWaitRet, "camwait-ret-trace");
-  patch_faulting_load(kJd2019NuiGfxResCreateChk, "nuiGfx-rescreate-chk");
-  for (const auto& probe : kJd2019BailProbes) {
-    patch_faulting_load(probe.pc, "nuiGfx-bail-probe");
-  }
-  // Trace-hooks (log on entry, emulate the first instruction, resume at +4).
-  for (const auto& method : kJd2019TraceMethods) {
-    patch_faulting_load(method.address, "trace");
-  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+  do {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (try_consume()) {
+      return true;
+    }
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
 }
+
 }  // namespace
 
 Emulator::GameConfigLoadCallback::GameConfigLoadCallback(Emulator& emulator)
@@ -2148,6 +2251,24 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   auto memory = processor()->memory();
   auto guest_pc = guest_function->MapMachineCodeToGuestAddress(ex->pc());
 
+  auto return_to_guest_lr = [&]() -> bool {
+    const uint32_t lr = static_cast<uint32_t>(context->lr);
+    for (auto* fn : processor()->FindFunctionsWithAddress(lr)) {
+      if (fn && fn->is_guest()) {
+        auto* caller_fn = static_cast<cpu::GuestFunction*>(fn);
+        ex->set_resume_pc(caller_fn->MapGuestAddressToMachineCode(lr));
+        return true;
+      }
+    }
+    return false;
+  };
+  auto resume_after_hook_entry = [&]() -> bool {
+    context->r[12] = context->lr;
+    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
+        guest_pc + sizeof(uint32_t)));
+    return true;
+  };
+
   const bool nui_hook_fault =
       ex->code() == Exception::Code::kAccessViolation &&
       ex->access_violation_operation() ==
@@ -2159,19 +2280,12 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     if (nui_hook_fault && getter && guest_pc == getter) {
       const uint32_t wait_ms = static_cast<uint32_t>(context->r[3]);
       const uint32_t frame_ptr = static_cast<uint32_t>(context->r[4]);
+      const bool valid_arguments =
+          wait_ms <= kNuiMaximumWaitMilliseconds &&
+          NuiScanRangeWritable(memory, frame_ptr, kNuiSkeletonFrameSize);
       const bool injected =
-          frame_ptr &&
+          valid_arguments &&
           kernel::xam::WriteNuiSkeletonFrameToGuest(frame_ptr, wait_ms);
-      cpu::GuestFunction* caller_fn = nullptr;
-      if (injected) {
-        const uint32_t lr = static_cast<uint32_t>(context->lr);
-        for (auto* fn : processor()->FindFunctionsWithAddress(lr)) {
-          if (fn && fn->is_guest()) {
-            caller_fn = static_cast<cpu::GuestFunction*>(fn);
-            break;
-          }
-        }
-      }
 
       static std::atomic<uint32_t> getter_calls{0};
       const uint32_t n =
@@ -2186,19 +2300,17 @@ bool Emulator::ExceptionCallback(Exception* ex) {
             kernel::xam::GetEngagedNuiTrackingId(),
             static_cast<uint32_t>(context->lr));
       }
-      kernel::xam::ResetNuiSkeletonFrameEvent();
+      if (valid_arguments) {
+        kernel::xam::ResetNuiSkeletonFrameEvent();
+      }
 
-      if (injected && caller_fn) {
-        context->r[3] = 0;
-        ex->set_resume_pc(caller_fn->MapGuestAddressToMachineCode(
-            static_cast<uint32_t>(context->lr)));
+      context->r[3] =
+          valid_arguments ? (injected ? 0u : kNuiFrameNoData) : 0x80070057u;
+      if (return_to_guest_lr()) {
         return true;
       }
 
-      context->r[12] = context->lr;
-      ex->set_resume_pc(
-          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-      return true;
+      return resume_after_hook_entry();
     }
   }
 
@@ -2207,7 +2319,9 @@ bool Emulator::ExceptionCallback(Exception* ex) {
         g_nui_skeleton_tracking_enable_hook.load(std::memory_order_relaxed);
     if (nui_hook_fault && tracking_enable && guest_pc == tracking_enable) {
       const uint32_t event_handle = static_cast<uint32_t>(context->r[3]);
-      kernel::xam::SetNuiSkeletonFrameEvent(event_handle);
+      const uint32_t flags = static_cast<uint32_t>(context->r[4]);
+      const uint32_t result =
+          kernel::xam::ConfigureNuiSkeletonTracking(event_handle, flags);
       static std::atomic<uint32_t> enable_calls{0};
       const uint32_t n =
           enable_calls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2215,1063 +2329,44 @@ bool Emulator::ExceptionCallback(Exception* ex) {
         XELOGW(
             "NUI skeleton tracking enable #{} @ {:08X}: hEvent={:08X} "
             "flags={:08X}",
-            n, tracking_enable, event_handle,
-            static_cast<uint32_t>(context->r[4]));
+            n, tracking_enable, event_handle, flags);
       }
-      context->r[12] = context->lr;
-      ex->set_resume_pc(
-          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-      return true;
-    }
-  }
-
-  // Just Dance 2019 NuiInitialize step diagnostics. These faithfully re-implement
-  // the patched-out instruction (so behaviour is unchanged) and log each init
-  // step's HRESULT, so a run shows exactly which step bails before the title
-  // decompresses its NUI databases.
-  if (nui_hook_fault && IsJustDance2019TitleId(title_id()) &&
-      (guest_pc == kJd2019NuiInitStep2Ret ||
-       guest_pc == kJd2019NuiInitStep3Ret)) {
-    const uint32_t step = (guest_pc == kJd2019NuiInitStep2Ret) ? 2u : 3u;
-    const uint32_t ret = static_cast<uint32_t>(context->r[3]);
-    XELOGW("JD2019 NUI initStep{} returned HRESULT={:08X} ({})", step, ret,
-           (ret & 0x80000000u) ? "FAIL/negative" : "ok");
-    context->r[26] = context->r[3];  // emulate `mr r26,r3`
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-    return true;
-  }
-
-  if (nui_hook_fault && IsJustDance2019TitleId(title_id()) &&
-      guest_pc == kJd2019NuiInitR26Check) {
-    const int32_t r26 = static_cast<int32_t>(context->r[26]);
-    const bool bail = r26 < 0;  // re-implement `blt 0x82B4C4FC`
-    XELOGW("JD2019 NUI init r26 (post-step1) = {:08X} -> {}",
-           static_cast<uint32_t>(r26),
-           bail ? "BAIL to error exit (this HRESULT blocks the DB load)"
-                : "continue");
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
-        bail ? kJd2019NuiInitR26CheckTaken : kJd2019NuiInitR26CheckFall));
-    return true;
-  }
-
-  if (nui_hook_fault && IsJustDance2019TitleId(title_id()) &&
-      guest_pc == kJd2019NuiInitR21Gate) {
-    const uint32_t r21 = static_cast<uint32_t>(context->r[21]);
-    const bool skip = r21 == 0;  // re-implement `beq 0x82B4C278`
-    XELOGW("JD2019 NUI init r21 (skeleton/head-orientation gate) = {:08X} -> {}",
-           r21, skip ? "SKIP step2/3" : "run step2");
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
-        skip ? kJd2019NuiInitR21GateTaken : kJd2019NuiInitR21GateFall));
-    return true;
-  }
-
-  // Just Dance 2019 device-presence gate. The three hooked leaf methods fault on
-  // their patched first instruction; reproduce each one's real result (so guest
-  // behaviour is unchanged when no body is present), then report device-present /
-  // tracked / slot-0 once the host sensor has a tracked body, breaking the
-  // engine's "0 devices" wall. Joint data is delivered by the universal injector
-  // above; nothing title-specific is written here.
-  if (nui_hook_fault &&
-      (guest_pc == kJd2019GetSlotIndexFromDeviceId ||
-       guest_pc == kJd2019IsDeviceTracked ||
-       guest_pc == kJd2019GetDeviceCount) &&
-      IsJustDance2019TitleId(title_id())) {
-    auto read_probe_u32 = [memory](uint32_t address, uint32_t* out) -> bool {
-      if (!address || address + sizeof(uint32_t) < address) {
-        return false;
-      }
-      auto* heap = memory->LookupHeap(address);
-      if (!heap || heap != memory->LookupHeap(address + sizeof(uint32_t) - 1)) {
-        return false;
-      }
-      const auto access =
-          heap->QueryRangeAccess(address, address + sizeof(uint32_t) - 1);
-      if (access != xe::memory::PageAccess::kReadOnly &&
-          access != xe::memory::PageAccess::kReadWrite &&
-          access != xe::memory::PageAccess::kExecuteReadOnly &&
-          access != xe::memory::PageAccess::kExecuteReadWrite) {
-        return false;
-      }
-      *out = xe::load_and_swap<uint32_t>(
-          memory->TranslateVirtual<uint8_t*>(address));
-      return true;
-    };
-
-    const uint32_t arg = static_cast<uint32_t>(context->r[3]);
-    const char* name = "";
-    uint32_t result = 0;
-    uint32_t resume_pc = 0;
-    uint32_t probe_index = 0;
-    if (guest_pc == kJd2019GetDeviceCount) {
-      name = "getDeviceCount";
-      probe_index = 2;
-      resume_pc = kJd2019GetDeviceCountResumePc;
-      read_probe_u32(arg + kJd2019DeviceCountFieldOffset, &result);
-    } else {
-      const bool is_slot = guest_pc == kJd2019GetSlotIndexFromDeviceId;
-      name = is_slot ? "getSlotIndexFromDeviceId" : "isDeviceTracked";
-      probe_index = is_slot ? 0u : 1u;
-      resume_pc =
-          is_slot ? kJd2019GetSlotIndexResumePc : kJd2019IsDeviceTrackedResumePc;
-      result = is_slot ? 0xFFFFFFFFu : 0u;
-      if (arg < 10) {
-        const uint32_t base =
-            is_slot ? kJd2019NuiDeviceTableSlot : kJd2019NuiDeviceTableTracked;
-        read_probe_u32(base + arg * kJd2019NuiDeviceTableStride, &result);
-      }
-    }
-
-    // Single sensor, single body -> our one skeleton maps to slot 0 regardless
-    // of the queried device id. Fall through to the real value when no body is
-    // tracked (nui_state < required), keeping behaviour identical.
-    const uint32_t nui_state = kernel::xam::GetNuiInjectionState();
-    const uint32_t real_result = result;
-    if (guest_pc == kJd2019GetDeviceCount) {
-      if (nui_state >= 1) {
-        result = 1;
-      }
-    } else if (guest_pc == kJd2019GetSlotIndexFromDeviceId) {
-      if (nui_state >= 2) {
-        result = 0;
-      }
-    } else {  // isDeviceTracked
-      if (nui_state >= 2) {
-        result = 1;
-      }
-    }
-
-    static std::atomic<uint32_t> probe_counts[3] = {};
-    const uint32_t count =
-        probe_counts[probe_index].fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count <= 24 || (count & (count - 1)) == 0) {
-      XELOGW(
-          "JD2019 NUI probe: {} #{} arg={:08X} -> {:08X} (real {:08X}, nui "
-          "state={}, tracked={})",
-          name, count, arg, result, real_result, nui_state,
-          kernel::xam::GetNuiTrackedSkeletonCount());
-    }
-    context->r[3] = result;
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(resume_pc));
-    return true;
-  }
-
-  // --- Just Dance 2019 crash recovery (fixes the freeze/crash when a real body
-  // is tracked). When the player appears, the engine's per-player feedback and
-  // per-joint refinement code dereferences pointers that are uninitialised or
-  // garbage in Xenia (there is no full depth/segmentation pipeline), so it faults
-  // and the title hangs. These handlers catch those READ access violations and
-  // recover exactly as the engine would on a clean miss, so processing continues.
-  const bool jd_recovery_title = IsJustDance2019TitleId(title_id());
-
-  // Specific feedback/joint sites get smarter recovery than blanket null-zeroing
-  // (zeroing the feedback wrapper just cascades deeper into an infinite loop).
-  auto is_jd_specific_recovery_pc = [](uint32_t pc) {
-    return pc == 0x826A2CC8u || pc == 0x826A2C80u || pc == 0x8280D9A4u ||
-           pc == 0x82843BF8u || pc == 0x826B6604u;
-  };
-
-  // Generic null-read recovery: an access-violation READ whose effective address
-  // lands in the X360 null page (< 64 KiB) is emulated as a hardware null read
-  // (returns 0). Decode the faulting load, write 0 to its destination, resume at
-  // the next instruction. Title-gated so it can't mask real null derefs in other
-  // titles; the specific PCs above are deferred to their own handlers.
-  if (jd_recovery_title && !is_jd_specific_recovery_pc(guest_pc) &&
-      ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead) {
-    const auto* instr_ptr = memory->TranslateVirtual<uint8_t*>(guest_pc);
-    const uint32_t instr =
-        instr_ptr ? xe::load_and_swap<uint32_t>(instr_ptr) : 0;
-    const uint32_t op = instr >> 26;
-    const uint32_t rd = (instr >> 21) & 0x1F;
-    const uint32_t ra = (instr >> 16) & 0x1F;
-    const uint32_t rb = (instr >> 11) & 0x1F;
-    bool handled = false, is_fpr = false, update = false, indexed = false;
-    int32_t disp = 0;
-    // 0x80000000 (`lwz r0,0(r0)`) is OUR faulting-load hook sentinel, not a guest
-    // null read. Decode ONLY genuine guest loads so our own hooks still fire.
-    if (instr != kNuiFaultingLoadWord) {
-      switch (op) {
-        case 32: case 34: case 40: case 42:  // lwz lbz lhz lha
-          handled = true; break;
-        case 33: case 35: case 41: case 43:  // lwzu lbzu lhzu lhau
-          handled = update = true; break;
-        case 48: case 50:  // lfs lfd
-          handled = is_fpr = true; break;
-        case 49: case 51:  // lfsu lfdu
-          handled = is_fpr = update = true; break;
-        case 58:  // ld(0)/ldu(1)/lwa(2) - DS-form
-          handled = true; update = (instr & 0x3) == 1;
-          disp = static_cast<int16_t>(instr & 0xFFFC); break;
-        case 31: {
-          indexed = true;
-          switch ((instr >> 1) & 0x3FF) {
-            case 23: case 87: case 279: case 343: case 21:  // lwzx lbzx lhzx lhax ldx
-              handled = true; break;
-            case 55: case 119: case 311: case 375: case 53:  // *ux
-              handled = update = true; break;
-            case 535: case 599:  // lfsx lfdx
-              handled = is_fpr = true; break;
-            case 567: case 631:  // lfsux lfdux
-              handled = is_fpr = update = true; break;
-          }
-          break;
-        }
-      }
-      if (handled && op != 58 && op != 31) {
-        disp = static_cast<int16_t>(instr & 0xFFFF);  // D-form offset
-      }
-    }
-    if (handled) {
-      const uint64_t base = (ra == 0) ? 0 : context->r[ra];
-      const uint32_t ea = indexed
-                              ? static_cast<uint32_t>(base + context->r[rb])
-                              : static_cast<uint32_t>(base + disp);
-      if (ea < 0x10000u) {  // null-page read: emulate X360 (returns 0)
-        if (is_fpr) {
-          context->f[rd] = 0.0;
-        } else {
-          context->r[rd] = 0;
-        }
-        if (update && ra != 0) {
-          context->r[ra] = ea;
-        }
-        static std::atomic<uint32_t> jd_nullread{0};
-        const uint32_t n = jd_nullread.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 16 || (n & (n - 1)) == 0) {
-          XELOGW("JD2019 null-read #{} @ {:08X} instr={:08X} ea={:08X} -> dest 0",
-                 n, guest_pc, instr, ea);
-        }
-        ex->set_resume_pc(
-            guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
+      context->r[3] = result;
+      if (return_to_guest_lr()) {
         return true;
       }
+      return resume_after_hook_entry();
     }
   }
 
-  // Per-player feedback accessor (vtable slot 0x98) at 0x826A2CC8: null/garbage
-  // feedback deref -> return to caller with r3=0 (skip the whole feedback wrapper;
-  // zeroing it in place just cascades deeper into an infinite loop).
-  if (jd_recovery_title && guest_pc == 0x826A2CC8u &&
-      ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead) {
-    const uint32_t lr = static_cast<uint32_t>(context->lr);
-    cpu::GuestFunction* caller_fn = nullptr;
-    for (auto* fn : processor()->FindFunctionsWithAddress(lr)) {
-      if (fn && fn->is_guest()) {
-        caller_fn = static_cast<cpu::GuestFunction*>(fn);
-        break;
-      }
-    }
-    if (caller_fn) {
-      context->r[3] = 0;
-      static std::atomic<uint32_t> n{0};
-      const uint32_t c = n.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (c <= 8 || (c & (c - 1)) == 0) {
-        XELOGW("JD2019 feedback-null recovery #{} @ 0x826A2CC8 -> caller {:08X}",
-               c, lr);
-      }
-      ex->set_resume_pc(caller_fn->MapGuestAddressToMachineCode(lr));
-      return true;
-    }
-  }
-
-  // Per-player feedback accessor (vtable slot 0x94) at 0x826A2C80: invalid (non-
-  // null) feedback deref -> resume at the function's OWN null-feedback epilogue
-  // 0x826A2CAC (what the engine does for null feedback) and zero the 2-dword out
-  // buffer [r31] so the caller reads a clean zero.
-  if (jd_recovery_title && guest_pc == 0x826A2C80u &&
-      ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead) {
-    const uint32_t out_ptr = static_cast<uint32_t>(context->r[31]);
-    if (out_ptr) {
-      auto* out = memory->TranslateVirtual<uint8_t*>(out_ptr);
-      if (out) {
-        std::memset(out, 0, 8);
-      }
-    }
-    static std::atomic<uint32_t> n{0};
-    const uint32_t c = n.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (c <= 8 || (c & (c - 1)) == 0) {
-      XELOGW("JD2019 feedback-skip recovery #{} @ 0x826A2C80 -> resume 0x826A2CAC",
-             c);
-    }
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(0x826A2CACu));
-    return true;
-  }
-
-  // Per-joint refinement loop at 0x8280D9A4: `lwzx r3,r4,r28` reads from a depth/
-  // segmentation buffer that is invalid in Xenia. The loop's own out-of-bounds
-  // branch target 0x8280D9F0 continues without using r3, so resume there to drop
-  // the element cleanly.
-  if (jd_recovery_title && guest_pc == 0x8280D9A4u &&
-      ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead) {
-    static std::atomic<uint32_t> n{0};
-    const uint32_t c = n.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (c <= 8 || (c & (c - 1)) == 0) {
-      XELOGW("JD2019 joint-loop recovery #{} @ 0x8280D9A4 -> resume 0x8280D9F0",
-             c);
-    }
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(0x8280D9F0u));
-    return true;
-  }
-
-  // ===== Ported JD2019 GPU/camera/silhouette/depth/engage handlers (from the
-  // working fork). All gated on jd_recovery_title (== IsJustDance2019TitleId).
-
-  // JD2019 early-init protected zero-page read at 0x82843BF8 (fault addr 0xB0):
-  // emulate the read as 0 (r30=0) and resume at +4.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == 0x82843BF8u &&
-      ex->fault_address() == 0xB0) {
-    static std::atomic<uint32_t> jd2019_zero_page_read_recoveries{0};
-    const uint32_t recovery_count =
-        jd2019_zero_page_read_recoveries.fetch_add(1,
-                                                   std::memory_order_relaxed) +
-        1;
-    context->r[30] = 0;
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(0x82843BFC));
-    if (recovery_count <= 16 || (recovery_count & (recovery_count - 1)) == 0) {
-      XELOGW(
-          "JD2019 NUI early init recovery #{}: emulated protected zero-page "
-          "read at guest PC 0x{:08X}; fault=0x{:016X}, r3={:08X}, "
-          "r11={:08X}, r30=00000000",
-          recovery_count, guest_pc, ex->fault_address(),
-          static_cast<uint32_t>(context->r[3]),
-          static_cast<uint32_t>(context->r[11]));
-    }
-    return true;
-  }
-
-  // JD2019 depth-refinement ENTRY hook at 0x826B6548 (patched to fault). Emulate
-  // the patched-out `std r31,-8(r1)`, then inject our guest depth buffer into r4
-  // if published. Resume at entry+4.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      jd_recovery_title && guest_pc == kJd2019DepthRefineEntry) {
-    const uint32_t ea = static_cast<uint32_t>(context->r[1]) - 8;
-    if (auto* slot = memory->TranslateVirtual<uint8_t*>(ea)) {
-      xe::store_and_swap<uint64_t>(slot, context->r[31]);
-    }
-    const uint32_t depth_buffer = kernel::xam::GetNuiDepthGuestAddress();
-    bool injected = false;
-    if (depth_buffer) {
-      context->r[4] = depth_buffer;
-      injected = true;
-    }
-    static std::atomic<uint32_t> jd2019_depth_inject_count{0};
-    const uint32_t n =
-        jd2019_depth_inject_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || n % 600 == 0) {
-      XELOGW(
-          "JD2019 NUI depth-refine entry #{}: injected={} r4={:08X} "
-          "(depth_buffer={:08X})",
-          n, injected ? 1 : 0, static_cast<uint32_t>(context->r[4]),
-          depth_buffer);
-    }
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019DepthRefineResume));
-    return true;
-  }
-
-  // JD2019 depth-buffer getter result read at 0x8270E480 (`lwz r3,84(r1)`).
-  // Emulate the load with the manager's real (empty) result; the SDK-stride depth
-  // buffers stay published but are NOT substituted here (deeper RE needed).
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      jd_recovery_title && guest_pc == kJd2019DepthGetterRead) {
-    const uint32_t r1 = static_cast<uint32_t>(context->r[1]);
-    uint32_t real_result = 0;
-    if (auto* p = memory->TranslateVirtual<uint8_t*>(r1 + 84)) {
-      real_result = xe::load_and_swap<uint32_t>(p);
-    }
-    const uint32_t depth_buffer = kernel::xam::GetNuiDepth384GuestAddress();
-    const uint32_t mini_buffer = kernel::xam::GetNuiMini128GuestAddress();
-    context->r[3] = real_result;
-    static std::atomic<uint32_t> jd2019_depth_getter_count{0};
-    const uint32_t n =
-        jd2019_depth_getter_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || n % 600 == 0) {
-      XELOGW(
-          "JD2019 NUI depth-getter #{}: real={:08X} (NOT substituted; "
-          "depth384={:08X} mini128={:08X} ready)",
-          n, real_result, depth_buffer, mini_buffer);
-    }
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019DepthGetterResume));
-    return true;
-  }
-
-  // NUI init camera-gate (0x82B4C544 `blt cr6,0x82B4C56C`): FORCE fall-through
-  // (run nuiGfxInit) regardless of r26, so the camera/depth init executes.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      jd_recovery_title && guest_pc == kJd2019NuiInitCamGate) {
-    const int32_t r26 = static_cast<int32_t>(context->r[26]);
-    static std::atomic<uint32_t> cam_gate_calls{0};
-    const uint32_t n = cam_gate_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 NUI init cam-gate #{} r26={:08X} ({}) -> FORCING nuiGfxInit to "
-          "run (camera/depth init)",
-          n, static_cast<uint32_t>(r26), r26 < 0 ? "would-skip" : "would-run");
-    }
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019NuiInitCamGateRun));
-    return true;
-  }
-
-  // nuiGfxInit first-call load (0x82B49280 `lwz r10,-0x6AE4(r11)`).
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019NuiGfxFirstCallLoad) {
-    const uint32_t r11 = static_cast<uint32_t>(context->r[11]);
-    const uint32_t ea = r11 - 0x6AE4u;
-    uint32_t target = 0xDEADDEADu;
-    if (auto* p = memory->TranslateVirtual<uint8_t*>(ea)) {
-      target = xe::load_and_swap<uint32_t>(p);
-    }
-    context->r[10] = target;  // emulate the lwz
-    static std::atomic<uint32_t> firstcall_calls{0};
-    const uint32_t n =
-        firstcall_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 nuiGfxInit RAN #{}: r11={:08X} first-call target "
-          "[{:08X}]={:08X} (0x82F8BF0C=PsCamDeviceRequest thunk)",
-          n, r11, ea, target);
-    }
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
-        kJd2019NuiGfxFirstCallLoad + 4));
-    return true;
-  }
-
-  // nuiGfxInit device-count read (0x82B4929C `lwz r11,0x54(r1)`). Trace only.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019NuiGfxCountRead) {
-    const uint32_t r1 = static_cast<uint32_t>(context->r[1]);
-    uint32_t cnt = 0;
-    if (auto* p = memory->TranslateVirtual<uint8_t*>(r1 + 0x54u)) {
-      cnt = xe::load_and_swap<uint32_t>(p);
-    }
-    context->r[11] = cnt;  // emulate the load with the NATURAL count
-    static std::atomic<uint32_t> count_calls{0};
-    const uint32_t n = count_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 16 || (n & (n - 1)) == 0) {
-      XELOGW("JD2019 nuiGfxInit count-read #{}: N=[r1+0x54]={:08X} (4=full init)",
-             n, cnt);
-    }
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019NuiGfxCountRead + 4));
-    return true;
-  }
-
-  // Camera thread (NuipThreadRoutine 0x82B4B3A8) `li r3,1` at 0x82B4B40C trace.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      jd_recovery_title && guest_pc == kJd2019CamThreadGfxInit) {
-    const uint32_t r31 = static_cast<uint32_t>(context->r[31]);  // 0x82FE3110
-    auto rd = [&](uint32_t ea) -> uint32_t {
-      if (auto* p = memory->TranslateVirtual<uint8_t*>(ea)) {
-        return xe::load_and_swap<uint32_t>(p);
-      }
-      return 0xDEADDEADu;
-    };
-    static std::atomic<uint32_t> ct_calls{0};
-    const uint32_t n = ct_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 camThread nuiGfxInit(1) #{}: r31={:08X} [+0x80]={:08X} "
-          "[+0x24]={:08X} -> calling full camera init",
-          n, r31, rd(r31 + 0x80u), rd(r31 + 0x24u));
-    }
-    context->r[3] = 1;  // emulate `li r3,1`
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
-        kJd2019CamThreadGfxInit + 4));
-    return true;
-  }
-
-  // Camera dispatcher KeWaitForMultipleObjects return (0x82B4B590 `slwi r11,r3,2`).
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019CamWaitRet) {
-    const uint32_t r3 = static_cast<uint32_t>(context->r[3]);
-    context->r[11] = (r3 << 2) & 0xFFFFFFFFu;  // emulate slwi r11,r3,2
-    static std::atomic<uint32_t> wr_calls{0};
-    const uint32_t n = wr_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 16 || (n & (n - 1)) == 0) {
-      XELOGW("JD2019 camera wait-return #{}: KeWaitForMultipleObjects -> {:08X}",
-             n, r3);
-    }
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019CamWaitRet + 4));
-    return true;
-  }
-
-  // nuiGfxInit full-body bail probes: re-implement each branch + log which bails.
-  if (ex->code() == Exception::Code::kAccessViolation && jd_recovery_title) {
-    for (size_t i = 0; i < kJd2019BailProbeCount; ++i) {
-      const auto& probe = kJd2019BailProbes[i];
-      if (guest_pc != probe.pc) {
-        continue;
-      }
-      const uint32_t v = static_cast<uint32_t>(context->r[probe.reg]);
-      const bool bail = probe.bail_if_zero ? (v == 0u)
-                                           : (static_cast<int32_t>(v) < 0);
-      static std::atomic<uint32_t> probe_counts[kJd2019BailProbeCount] = {};
-      const uint32_t n =
-          probe_counts[i].fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 4 || (n & (n - 1)) == 0) {
-        XELOGW("JD2019 nuiGfxInit bail-probe {} #{}: value={:08X} -> {}",
-               probe.name, n, v, bail ? "BAIL (camera init aborts here)" : "ok");
-      }
-      ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
-          bail ? probe.bail_pc : probe.fall_pc));
-      return true;
-    }
-  }
-
-  // nuiGfxInit camera-resource-create result (0x82B494A0 `blt cr6,0x82B494C4`).
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      jd_recovery_title && guest_pc == kJd2019NuiGfxResCreateChk) {
-    const int32_t r3 = static_cast<int32_t>(context->r[3]);
-    const uint32_t r31 = static_cast<uint32_t>(context->r[31]);  // 0x82FE3110
-    uint32_t gate450 = 0xDEADDEADu;
-    if (auto* p = memory->TranslateVirtual<uint8_t*>(r31 + 0x450u)) {
-      gate450 = xe::load_and_swap<uint32_t>(p);
-    }
-    const bool bail = r3 < 0;
-    static std::atomic<uint32_t> rc_calls{0};
-    const uint32_t n = rc_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 nuiGfxInit res-create #{}: 0x82B45D70 result={:08X} "
-          "[+0x450]={:08X} -> {}",
-          n, static_cast<uint32_t>(r3), gate450,
-          bail ? "BAIL (no gfxC entry)" : "OK (proceed to create entry)");
-    }
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
-        bail ? kJd2019NuiGfxResCreateBail : kJd2019NuiGfxResCreateOk));
-    return true;
-  }
-
-  // JD2019 depth-image loop null read at 0x826B6604: skip the WHOLE function via
-  // its epilogue 0x826B66B4 (result is discarded by the adapter caller).
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == 0x826B6604u) {
-    static std::atomic<uint32_t> jd2019_depth_loop_recoveries{0};
-    const uint32_t n =
-        jd2019_depth_loop_recoveries.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 NUI depth-loop recovery #{}: null depth buffer at 0x826B6604 "
-          "(fault=0x{:016X}) -> return via epilogue 0x826B66B4",
-          n, ex->fault_address());
-    }
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(0x826B66B4));
-    return true;
-  }
-
-  // JD2019 scoring feedback-retry block at 0x826A81B0 / 0x826A81D4 / 0x826A81DC:
-  // repair the unreadable per-player feedback pointer (zero/seed its page) and,
-  // when a real body is present, seed a minimal feedback object so the read
-  // succeeds; otherwise skip the element cleanly.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title &&
-      (guest_pc == 0x826A81B0 || guest_pc == 0x826A81D4 ||
-       guest_pc == 0x826A81DC)) {
-    static std::atomic<uint32_t> jd2019_nui_scoring_recoveries{0};
-    static std::atomic<uint32_t> jd2019_nui_zeroed_feedback_page{0};
-    const uint32_t recovery_count =
-        jd2019_nui_scoring_recoveries.fetch_add(1, std::memory_order_relaxed) +
-        1;
-    const uint32_t feedback_ptr = static_cast<uint32_t>(context->r[5]);
-    bool feedback_page_zeroed = false;
-    bool feedback_object_seeded = false;
-    uint32_t feedback_tracked_count = kernel::xam::GetNuiTrackedSkeletonCount();
-    uint32_t feedback_tracking_id = kernel::xam::GetEngagedNuiTrackingId();
-    uint32_t feedback_waited_count = feedback_tracked_count;
-
-    if (guest_pc == 0x826A81B0) {
-      constexpr uint32_t kFeedbackPageSize = 0x1000;
-      const uint32_t feedback_page = feedback_ptr & ~(kFeedbackPageSize - 1);
-      if (feedback_page &&
-          jd2019_nui_zeroed_feedback_page.load(std::memory_order_relaxed) !=
-              feedback_page) {
-        auto feedback_heap = memory->LookupHeap(feedback_page);
-        if (feedback_heap &&
-            feedback_heap == memory->LookupHeap(feedback_page +
-                                                kFeedbackPageSize - 1)) {
-          const auto page_access = feedback_heap->QueryRangeAccess(
-              feedback_page, feedback_page + kFeedbackPageSize - 1);
-          if (page_access == xe::memory::PageAccess::kNoAccess) {
-            feedback_page_zeroed = feedback_heap->AllocFixed(
-                feedback_page, kFeedbackPageSize, kFeedbackPageSize,
-                kMemoryAllocationReserve | kMemoryAllocationCommit,
-                kMemoryProtectRead | kMemoryProtectWrite);
-          } else {
-            if (page_access != xe::memory::PageAccess::kReadWrite &&
-                page_access != xe::memory::PageAccess::kExecuteReadWrite) {
-              feedback_heap->Protect(feedback_page, kFeedbackPageSize,
-                                     kMemoryProtectRead | kMemoryProtectWrite);
-            }
-            feedback_page_zeroed = true;
-          }
-
-          if (feedback_page_zeroed) {
-            auto page = memory->TranslateVirtual<uint8_t*>(feedback_page);
-            std::fill_n(page, kFeedbackPageSize, uint8_t(0));
-            const uint32_t feedback_offset = feedback_ptr - feedback_page;
-            constexpr uint32_t kFeedbackObjectOffset = 0x200;
-            constexpr uint32_t kCachedFeedbackPointerOffset = 0x54;
-            constexpr uint32_t kTrackingIdOffset = 0x54;
-            constexpr uint32_t kFeedbackByte0Offset = 0x8C;
-            constexpr uint32_t kFeedbackByte1Offset = 0x8D;
-            const uint32_t feedback_object =
-                feedback_page + kFeedbackObjectOffset;
-            if (feedback_tracked_count == 0 || feedback_tracking_id == 0) {
-              feedback_waited_count =
-                  kernel::xam::WaitForNuiTrackedSkeleton(7000);
-              feedback_tracked_count =
-                  kernel::xam::GetNuiTrackedSkeletonCount();
-              feedback_tracking_id = kernel::xam::GetEngagedNuiTrackingId();
-            }
-            auto store_guest_u32 = [](uint8_t* target, uint32_t value) {
-              target[0] = uint8_t(value >> 24);
-              target[1] = uint8_t(value >> 16);
-              target[2] = uint8_t(value >> 8);
-              target[3] = uint8_t(value);
-            };
-            if (feedback_offset + kCachedFeedbackPointerOffset +
-                        sizeof(uint32_t) <=
-                    kFeedbackPageSize &&
-                feedback_tracked_count != 0 && feedback_tracking_id != 0) {
-              store_guest_u32(
-                  page + feedback_offset + kCachedFeedbackPointerOffset,
-                  feedback_object);
-              auto feedback = page + kFeedbackObjectOffset;
-              store_guest_u32(feedback + kTrackingIdOffset,
-                              feedback_tracking_id);
-              feedback[kFeedbackByte0Offset] = 1;
-              feedback[kFeedbackByte1Offset] = 0;
-              feedback_object_seeded = true;
-              jd2019_nui_zeroed_feedback_page.store(feedback_page,
-                                                    std::memory_order_relaxed);
-            }
-          }
-        }
-      }
-    }
-    const bool should_log =
-        recovery_count <= 32 || (recovery_count & (recovery_count - 1)) == 0;
-    const bool retry_seeded_feedback_read =
-        guest_pc == 0x826A81B0 && feedback_object_seeded;
-    if (should_log) {
-      XELOGW(
-          "JD2019 NUI scoring recovery #{}: repairing unreadable feedback "
-          "pointer 0x{:08X}/cached 0x{:08X} at title 0x{:08X} "
-          "guest PC 0x{:08X}; fault=0x{:016X}, zeroed_page={}, "
-          "seeded_feedback={}, action={}, sdk_tracked_count={}, "
-          "engaged_id={}, waited_count={}, "
-          "r3={:08X} r4={:08X} r6={:08X} r7={:08X} r8={:08X}",
-          recovery_count, feedback_ptr, static_cast<uint32_t>(context->r[31]),
-          title_id(), guest_pc, ex->fault_address(),
-          feedback_page_zeroed ? 1 : 0, feedback_object_seeded ? 1 : 0,
-          retry_seeded_feedback_read ? "retry" : "skip", feedback_tracked_count,
-          feedback_tracking_id, feedback_waited_count,
-          static_cast<uint32_t>(context->r[3]),
-          static_cast<uint32_t>(context->r[4]),
-          static_cast<uint32_t>(context->r[6]),
-          static_cast<uint32_t>(context->r[7]),
-          static_cast<uint32_t>(context->r[8]));
-    }
-    if (retry_seeded_feedback_read) {
-      return true;
-    }
-    context->r[5] = 0;
-    context->r[31] = 0;
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
-        guest_pc == 0x826A81B0 ? 0x826A81BC : 0x826A81C8));
-    return true;
-  }
-
-  // JD2019 recognition-path trace methods: emulate the patched first instruction
-  // (mfspr r12,lr or lis), log, then resume at +4 so the method runs normally.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title) {
-    for (size_t i = 0; i < kJd2019TraceMethodCount; ++i) {
-      if (guest_pc != kJd2019TraceMethods[i].address) {
-        continue;
-      }
-      const uint32_t fi = kJd2019TraceMethods[i].first_instr;
-      if (fi == 0x7D8802A6u) {
-        context->r[12] = context->lr;  // mfspr r12,lr
-      } else if ((fi >> 26) == 15) {   // addis/lis rD,rA,SIMM
-        const uint32_t rd = (fi >> 21) & 0x1F;
-        const uint32_t ra = (fi >> 16) & 0x1F;
-        const uint32_t hi = (fi & 0xFFFF) << 16;
-        const uint64_t base = (ra == 0) ? 0 : context->r[ra];
-        context->r[rd] = base + hi;
-      }
-      static std::atomic<uint32_t> trace_counts[kJd2019TraceMethodCount] = {};
-      const uint32_t n =
-          trace_counts[i].fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 16 || (n & (n - 1)) == 0) {
-        XELOGW(
-            "JD2019 NUI trace: {} #{} r3(this)={:08X} r4(arg)={:08X} caller "
-            "LR={:08X} inject_state={}",
-            kJd2019TraceMethods[i].name, n,
-            static_cast<uint32_t>(context->r[3]),
-            static_cast<uint32_t>(context->r[4]),
-            static_cast<uint32_t>(context->lr),
-            kernel::xam::GetNuiInjectionState());
-      }
-      ex->set_resume_pc(
-          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-      return true;
-    }
-  }
-
-  // JD2019 silhouette RENDER-GATE probe (read-only): dump the 3 gate inputs, then
-  // emulate `mflr r12` and resume so the render runs normally.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019SilhouetteRender) {
-    const uint32_t device = static_cast<uint32_t>(context->r[3]);
-    const uint32_t arg1 = static_cast<uint32_t>(context->r[4]);
-    auto rd32 = [&](uint32_t ea) -> uint32_t {
-      if (auto* p = memory->TranslateVirtual<uint8_t*>(ea)) {
-        return xe::load_and_swap<uint32_t>(p);
-      }
-      return 0xFFFFFFFFu;
-    };
-    auto rd64 = [&](uint32_t ea) -> uint64_t {
-      if (auto* p = memory->TranslateVirtual<uint8_t*>(ea)) {
-        return xe::load_and_swap<uint64_t>(p);
-      }
-      return 0;
-    };
-    const uint32_t gate1 = rd32(device + 0x1660u);
-    const uint64_t ts_now = rd64(device + 0x100u);
-    const uint64_t ts_prev = rd64(device + 0x3280u);
-    static std::atomic<uint32_t> render_calls{0};
-    const uint32_t n = render_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 16 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 silhouette render #{}: device={:08X} gate1[+1660]={:08X} "
-          "gate3(arg1&FF)={:02X} skelTS_now={:016X} skelTS_prev={:016X} "
-          "delta={} skel_inject_state={} tracked={}",
-          n, device, gate1, arg1 & 0xFFu, ts_now, ts_prev,
-          static_cast<int64_t>(ts_now - ts_prev),
-          kernel::xam::GetNuiInjectionState(),
-          kernel::xam::GetNuiTrackedSkeletonCount());
-    }
-    context->r[12] = context->lr;  // emulate the patched-out mflr r12
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-    return true;
-  }
-
-  // JD2019 NUI-GPU texture-POOL probe + per-entry ready-flag force at 0x82B4EF10.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019TexResolve) {
-    const uint32_t base = static_cast<uint32_t>(context->r[3]);
-    const uint32_t req = static_cast<uint32_t>(context->r[4]);
-    auto rd = [&](uint32_t ea) -> uint32_t {
-      if (auto* p = memory->TranslateVirtual<uint8_t*>(ea)) {
-        return xe::load_and_swap<uint32_t>(p);
-      }
-      return 0xDEADDEADu;
-    };
-    const uint32_t gfxc = rd(0x82FF1C84u);
-    const uint32_t req_type = req ? rd(req) : 0xFFFFFFFFu;
-    const uint32_t req_flag = req ? rd(req + 4u) : 0xFFFFFFFFu;
-    static std::atomic<uint32_t> res_calls{0};
-    const uint32_t n = res_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 12 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 TEX-RESOLVE #{}: base={:08X} req={:08X} type={:08X} flag={:08X} "
-          "| pool gfxC={:08X} [+0x8F2A4](t1/3)={:08X} [+0x8F414](t2)={:08X} "
-          "[base+0x238]={:08X}",
-          n, base, req, req_type, req_flag, gfxc,
-          gfxc != 0xDEADDEADu ? rd(gfxc + 0x8F2A4u) : 0xDEADDEADu,
-          gfxc != 0xDEADDEADu ? rd(gfxc + 0x8F414u) : 0xDEADDEADu,
-          rd(base + 0x238u));
-    }
-    if (auto* p = memory->TranslateVirtual<uint8_t*>(base + 0x238u)) {
-      const uint32_t v = xe::load_and_swap<uint32_t>(p);
-      xe::store_and_swap<uint32_t>(p, v | 1u);
-    }
-    context->r[12] = context->lr;  // emulate the patched-out mflr r12
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019TexResolve + 4));
-    return true;
-  }
-
-  // JD2019 TextureDyn handle probe at 0x82B501DC: log + emulate `stw r3,0x28(r31)`.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019TexDynStore) {
-    const uint32_t handle = static_cast<uint32_t>(context->r[3]);
-    const uint32_t texdyn_obj = static_cast<uint32_t>(context->r[31]);
-    static std::atomic<uint32_t> texdyn_calls{0};
-    const uint32_t n = texdyn_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 12 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 TEXDYN-STORE #{}: m_platformTextureDyn handle={:08X} -> "
-          "TextureDyn obj {:08X} (+0x28); handle==0 means no surface",
-          n, handle, texdyn_obj);
-    }
-    if (auto* p = memory->TranslateVirtual<uint8_t*>(texdyn_obj + 0x28u)) {
-      xe::store_and_swap<uint32_t>(p, handle);
-    }
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019TexDynStore + 4));
-    return true;
-  }
-
-  // JD2019 gfxC COMMITTER probe (read-only): dump the skeleton slot states.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019Committer) {
-    const uint32_t gfxc = static_cast<uint32_t>(context->r[3]);
-    const uint32_t skelframe = static_cast<uint32_t>(context->r[4]);
-    auto rd = [&](uint32_t ea) -> uint32_t {
-      if (auto* p = memory->TranslateVirtual<uint8_t*>(ea)) {
-        return xe::load_and_swap<uint32_t>(p);
-      }
-      return 0xFFFFFFFFu;
-    };
-    static std::atomic<uint32_t> commit_calls{0};
-    const uint32_t n = commit_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 12 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 COMMITTER #{} RAN: gfxC={:08X} skelFrame={:08X} "
-          "slots state:id = [{}:{:X} {}:{:X} {}:{:X} {}:{:X} {}:{:X} {}:{:X}]",
-          n, gfxc, skelframe, rd(skelframe + 0x30u), rd(skelframe + 0x34u),
-          rd(skelframe + 0x1F0u), rd(skelframe + 0x1F4u), rd(skelframe + 0x3B0u),
-          rd(skelframe + 0x3B4u), rd(skelframe + 0x570u), rd(skelframe + 0x574u),
-          rd(skelframe + 0x730u), rd(skelframe + 0x734u), rd(skelframe + 0x8F0u),
-          rd(skelframe + 0x8F4u));
-    }
-    context->r[12] = context->lr;  // emulate the patched-out mflr r12
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-    return true;
-  }
-
-  // JD2019 silhouette/depth cache diagnostics: registerBuffer (0x826B91C0) /
-  // getBufferStatus (0x826B8C28). Log caller + live cache, emulate `mflr r12`.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title &&
-      (guest_pc == kJd2019BufRegister || guest_pc == kJd2019BufStatus)) {
-    const bool is_register = (guest_pc == kJd2019BufRegister);
-    const uint32_t device = static_cast<uint32_t>(context->r[3]);
-    const uint32_t arg = static_cast<uint32_t>(context->r[4]);
-    const uint32_t caller_lr = static_cast<uint32_t>(context->lr);
-    static std::atomic<uint32_t> reg_calls{0};
-    static std::atomic<uint32_t> stat_calls{0};
-    const uint32_t n = (is_register ? reg_calls : stat_calls)
-                           .fetch_add(1, std::memory_order_relaxed) +
-                       1;
-    if ((is_register && n <= 4) || n <= 24 || (n & (n - 1)) == 0) {
-      uint32_t st[6] = {0}, tx[6] = {0};
-      for (int s = 0; s < 6; ++s) {
-        const uint32_t ea = device + kJd2019BufCacheBase + s * 16u;
-        if (auto* p = memory->TranslateVirtual<uint8_t*>(ea)) {
-          st[s] = xe::load_and_swap<uint32_t>(p);
-          tx[s] = xe::load_and_swap<uint32_t>(p + 8);
-        }
-      }
-      auto rd = [&](uint32_t ea) -> uint32_t {
-        if (auto* p = memory->TranslateVirtual<uint8_t*>(ea)) {
-          return xe::load_and_swap<uint32_t>(p);
-        }
-        return 0xDEADDEADu;
-      };
-      XELOGW(
-          "JD2019 silhouette {} #{} device={:08X} arg(texDyn)={:08X} "
-          "caller_LR={:08X} | cache s0={}/{:08X} s1={}/{:08X} s2={}/{:08X} "
-          "s3={}/{:08X} | gfxA[{:08X}]={:08X} gfxB[{:08X}]={:08X} "
-          "gfxC[{:08X}]={:08X} creatorInput[dev+0x134]={:08X}",
-          is_register ? "REGISTER" : "status", n, device, arg, caller_lr, st[0],
-          tx[0], st[1], tx[1], st[2], tx[2], st[3], tx[3], kJd2019GfxGlobalA,
-          rd(kJd2019GfxGlobalA), kJd2019GfxGlobalB, rd(kJd2019GfxGlobalB),
-          kJd2019GfxGlobalC, rd(kJd2019GfxGlobalC), rd(device + 0x134u));
-      const uint32_t gfxc = rd(kJd2019GfxGlobalC);
-      const uint32_t want_key = rd(device + 0x134u);
-      if (gfxc && gfxc != 0xDEADDEADu) {
-        for (int i = 0; i < 6; ++i) {
-          const uint32_t entry = gfxc + 0x160u * static_cast<uint32_t>(i);
-          XELOGW(
-              "  gfxC entry[{}] @ {:08X}: key[+224]={:08X} state[+228]={:08X} "
-              "(want key={:08X} state=2)",
-              i, entry, rd(entry + 0x224u), rd(entry + 0x228u), want_key);
-        }
-      }
-      for (int i = 0; i < 6; ++i) {
-        const uint32_t s = device + 0x130u + 0x1C0u * static_cast<uint32_t>(i);
-        XELOGW("  skelSlot[{}] @ {:08X}: state[+0]={:08X} id[+4]={:08X}", i, s,
-               rd(s), rd(s + 4u));
-      }
-      XELOGW(
-          "  produceBuf device+0x88={:08X} global+0x88[82FE3198]={:08X} "
-          "consumeDesc device+0xA0={:08X}",
-          rd(device + 0x88u), rd(0x82FE3198u), rd(device + 0xA0u));
-    }
-    context->r[12] = context->lr;  // emulate the patched-out mflr r12
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-    return true;
-  }
-
-  // JD2019 silhouette creator return value at 0x826B9264: force E_PENDING -> S_OK
-  // so registerBuffer marks the slot ready; emulate `lis r9,0x8000`.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019BufCreatorRet) {
-    const uint32_t hr = static_cast<uint32_t>(context->r[3]);
-    static std::atomic<uint32_t> creator_calls{0};
-    const uint32_t n =
-        creator_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGW("JD2019 silhouette CREATOR-RET #{} hr={:08X} ({})", n, hr,
-             hr == 0x8000000Au   ? "E_PENDING/queued-ok"
-             : hr == 0x8007048Fu ? "gfxA null (device not ready)"
-             : hr == 0x83010005u ? "gfxB/gfxC null"
-             : hr == 0x80070057u ? "E_INVALIDARG"
-                                 : "other");
-    }
-    if (hr == 0x8000000Au) {
-      context->r[3] = 0u;  // E_PENDING -> S_OK: mark the silhouette texture ready
-    }
-    context->r[9] = 0x80000000u;  // emulate `lis r9,0x8000`
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019BufCreatorRet + 4));
-    return true;
-  }
-
-  // JD2019 silhouette gate FORCE at 0x82B439DC: emulate `lwz r10,0x7C(r11)` but
-  // floor it non-zero so the creator passes the "NUI graphics ready" gate.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019CreatorGfxARead) {
-    const uint32_t r11 = static_cast<uint32_t>(context->r[11]);
-    uint32_t val = 0;
-    if (auto* p = memory->TranslateVirtual<uint8_t*>(r11 + 0x7Cu)) {
-      val = xe::load_and_swap<uint32_t>(p);  // the real gfxA value
-    }
-    if (val == 0) {
-      val = 1;  // floor to non-zero: pass the readiness gate
-    }
-    context->r[10] = val;  // emulate `lwz r10,0x7C(r11)` with the floored value
-    static std::atomic<uint32_t> gate_calls{0};
-    const uint32_t n = gate_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 4 || (n & (n - 1)) == 0) {
-      auto rd = [&](uint32_t ea) -> uint32_t {
-        if (auto* p = memory->TranslateVirtual<uint8_t*>(ea)) {
-          return xe::load_and_swap<uint32_t>(p);
-        }
-        return 0xDEADDEADu;
-      };
-      const uint32_t gfxc = rd(kJd2019GfxGlobalC);
-      uint32_t key[6] = {0}, sta[6] = {0};
-      for (int i = 0; i < 6; ++i) {
-        key[i] = rd(gfxc + 0x224u + i * 0x160u);
-        sta[i] = rd(gfxc + 0x228u + i * 0x160u);
-      }
-      XELOGW(
-          "JD2019 silhouette gate-force #{} gfxA->{:08X} | gfxC={:08X} streamtbl "
-          "key/state: [0]{:08X}/{} [1]{:08X}/{} [2]{:08X}/{} [3]{:08X}/{} "
-          "[4]{:08X}/{} [5]{:08X}/{}",
-          n, static_cast<uint32_t>(val), gfxc, key[0], sta[0], key[1], sta[1],
-          key[2], sta[2], key[3], sta[3], key[4], sta[4], key[5], sta[5]);
-    }
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
-        kJd2019CreatorGfxARead + 4));
-    return true;
-  }
-
-  // JD2019 engagement getter at 0x8269F104: emulate `mr r3,r5` and run normally
-  // (the engine's own VMX transform produces the cursor from the fed engage block).
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kRead &&
-      jd_recovery_title && guest_pc == kJd2019EngagePatch) {
-    const uint32_t bone = static_cast<uint32_t>(context->r[6]);
-    static std::atomic<uint32_t> engage_count{0};
-    const uint32_t n = engage_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGW(
-          "JD2019 engage getter #{} bone={} -> running engine VMX transform "
-          "(no inject; slot forced 0, engage block fed)",
-          n, bone);
-    }
-    context->r[3] = context->r[5];  // emulate `mr r3,r5`
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019EngageNormalResume));
-    return true;
-  }
-
-  // JD2019 adapter cursor-basis force at 0x82D6DB04: stamp device+0x120 and
-  // device+0x3190 with a valid mirror quaternion, then emulate `li r23,673`.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      jd_recovery_title && guest_pc == kJd2019AdapterBasisForce) {
-    const uint32_t device = static_cast<uint32_t>(context->r[28]);
-    if (device) {
-      auto put = [&](uint32_t off, float f) {
-        uint32_t u;
-        std::memcpy(&u, &f, sizeof(u));
-        if (auto* p = memory->TranslateVirtual<uint8_t*>(device + off)) {
-          xe::store_and_swap<uint32_t>(p, u);
-        }
-      };
-      for (uint32_t base_off : {0x120u, 0x3190u}) {
-        put(base_off + 0, 0.004f);
-        put(base_off + 4, 0.750f);
-        put(base_off + 8, 0.020f);
-        put(base_off + 12, 0.0f);
-      }
-    }
-    context->r[23] = 673;  // emulate `li r23,673`
-    ex->set_resume_pc(
-        guest_function->MapGuestAddressToMachineCode(kJd2019AdapterBasisResume));
-    return true;
-  }
-
-  auto return_to_guest_lr = [&]() -> bool {
-    const uint32_t lr = static_cast<uint32_t>(context->lr);
-    for (auto* fn : processor()->FindFunctionsWithAddress(lr)) {
-      if (fn && fn->is_guest()) {
-        auto* caller_fn = static_cast<cpu::GuestFunction*>(fn);
-        ex->set_resume_pc(caller_fn->MapGuestAddressToMachineCode(lr));
+  {
+    const uint32_t set_tracked =
+        g_nui_skeleton_set_tracked_hook.load(std::memory_order_relaxed);
+    if (nui_hook_fault && set_tracked && guest_pc == set_tracked) {
+      const uint32_t tracking_ids_ptr = static_cast<uint32_t>(context->r[3]);
+      context->r[3] =
+          kernel::xam::ConfigureNuiTrackedSkeletons(tracking_ids_ptr);
+      if (return_to_guest_lr()) {
         return true;
       }
+      return resume_after_hook_entry();
     }
-    return false;
-  };
+  }
+
+  {
+    const uint32_t frame_end =
+        g_nui_set_frame_end_event_hook.load(std::memory_order_relaxed);
+    if (nui_hook_fault && frame_end && guest_pc == frame_end) {
+      const uint32_t event_handle = static_cast<uint32_t>(context->r[3]);
+      const uint32_t flags = static_cast<uint32_t>(context->r[4]);
+      context->r[3] =
+          kernel::xam::ConfigureNuiFrameEndEvent(event_handle, flags);
+      if (return_to_guest_lr()) {
+        return true;
+      }
+      return resume_after_hook_entry();
+    }
+  }
 
   {
     uint32_t lock_rect_target = 0;
@@ -3344,36 +2439,31 @@ bool Emulator::ExceptionCallback(Exception* ex) {
       const uint32_t frame_limit = static_cast<uint32_t>(context->r[6]);
       const uint32_t event_handle = static_cast<uint32_t>(context->r[7]);
       const uint32_t stream_out = static_cast<uint32_t>(context->r[8]);
-      const bool is_depth_320 = image_type == 0 && resolution == 1;
-      const bool is_color_640 = image_type == 1 && resolution == 2;
-      const bool is_depth_80 = image_type == 7 && resolution == 0;
-      const bool is_depth_color_space =
-          (image_type == 4 || image_type == 5) && resolution == 1;
-      const bool is_emulated_stream =
-          is_depth_320 || is_color_640 || is_depth_80 || is_depth_color_space;
+      const bool valid_arguments =
+          NuiIsSupportedImageStream(image_type, resolution) && frame_limit &&
+          frame_limit <= kNuiImageStreamFrameLimitMaximum &&
+          !(frame_flags & ~kNuiImageStreamFlagSuppressNoFrameData) &&
+          NuiScanRangeWritable(memory, stream_out, sizeof(uint32_t));
 
       static std::atomic<uint32_t> open_calls{0};
       const uint32_t n =
           open_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 16 || (n & (n - 1)) == 0 || is_emulated_stream) {
+      if (n <= 16 || (n & (n - 1)) == 0 || valid_arguments) {
         XELOGW(
             "NUI image open #{} @ {:08X}: type={} res={} flags={:08X} "
             "limit={} event={:08X} out={:08X} emulated={}",
             n, image_open, image_type, resolution, frame_flags, frame_limit,
-            event_handle, stream_out, is_emulated_stream ? 1 : 0);
+            event_handle, stream_out, valid_arguments ? 1 : 0);
       }
 
-      if (is_emulated_stream && stream_out) {
+      if (valid_arguments) {
         if (auto* p = memory->TranslateVirtual<uint8_t*>(stream_out)) {
           const uint32_t stream_handle =
-              is_color_640
-                  ? kNuiEmulatedColorStreamHandle
-                  : is_depth_80 ? kNuiEmulatedMiniDepthStreamHandle
-                                : is_depth_color_space
-                                      ? kNuiEmulatedDepthColorSpaceStreamHandle
-                                      : kNuiEmulatedDepthStreamHandle;
+              NuiRegisterEmulatedImageStream(image_type, resolution,
+                                             frame_flags, frame_limit,
+                                             event_handle);
           xe::store_and_swap<uint32_t>(p, stream_handle);
-          if (is_color_640) {
+          if (NuiIsColorImageType(image_type)) {
             kernel::xam::SetNuiColorFrameEvent(event_handle);
           } else {
             kernel::xam::SetNuiImageFrameEvent(event_handle);
@@ -3382,13 +2472,15 @@ bool Emulator::ExceptionCallback(Exception* ex) {
           if (return_to_guest_lr()) {
             return true;
           }
+          return resume_after_hook_entry();
         }
       }
 
-      context->r[12] = context->lr;
-      ex->set_resume_pc(
-          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-      return true;
+      context->r[3] = 0x80070057u;
+      if (return_to_guest_lr()) {
+        return true;
+      }
+      return resume_after_hook_entry();
     }
   }
 
@@ -3399,32 +2491,21 @@ bool Emulator::ExceptionCallback(Exception* ex) {
       const uint32_t stream = static_cast<uint32_t>(context->r[3]);
       const uint32_t wait_ms = static_cast<uint32_t>(context->r[4]);
       const uint32_t frame_out = static_cast<uint32_t>(context->r[5]);
-      const bool is_depth_stream = stream == kNuiEmulatedDepthStreamHandle;
-      const bool is_color_stream = stream == kNuiEmulatedColorStreamHandle;
-      const bool is_mini_depth_stream =
-          stream == kNuiEmulatedMiniDepthStreamHandle;
-      const bool is_depth_color_space_stream =
-          stream == kNuiEmulatedDepthColorSpaceStreamHandle;
+      uint32_t image_type = 0;
+      uint32_t resolution = 0;
+      uint32_t event_handle = 0;
+      const bool is_emulated_stream = NuiLookupEmulatedImageStream(
+          stream, &image_type, &resolution, &event_handle);
 
-      if ((is_depth_stream || is_color_stream || is_mini_depth_stream ||
-           is_depth_color_space_stream) &&
-          frame_out) {
-        if (is_color_stream) {
-          kernel::xam::ResetNuiColorFrameEvent();
-        } else {
-          kernel::xam::ResetNuiImageFrameEvent();
-        }
-        uint32_t node = 0;
-        if (is_color_stream) {
-          node = kernel::xam::GetNuiColorImageFrameNodeGuestAddress();
-        } else if (is_mini_depth_stream) {
-          node = kernel::xam::GetNuiMiniDepthImageFrameNodeGuestAddress();
-        } else if (is_depth_color_space_stream) {
-          node = kernel::xam::GetNuiDepthColorSpaceImageFrameNodeGuestAddress(
-              4);
-        } else {
-          node = kernel::xam::GetNuiImageFrameNodeGuestAddress();
-        }
+      if (is_emulated_stream &&
+          NuiScanRangeWritable(memory, frame_out, sizeof(uint32_t)) &&
+          wait_ms <= kNuiMaximumWaitMilliseconds) {
+        kernel::xam::ResetNuiFrameEvent(event_handle);
+        const uint32_t node =
+            NuiWaitForEmulatedImageFrame(stream, image_type, wait_ms)
+                ? kernel::xam::GetNuiImageFrameNodeGuestAddress(image_type,
+                                                                resolution)
+                : 0;
         if (auto* p = memory->TranslateVirtual<uint8_t*>(frame_out)) {
           xe::store_and_swap<uint32_t>(p, node);
           context->r[3] = node ? 0u : kNuiFrameNoData;
@@ -3435,74 +2516,25 @@ bool Emulator::ExceptionCallback(Exception* ex) {
           if (n <= 16 || (n & (n - 1)) == 0) {
             XELOGW(
                 "NUI image getter #{} @ {:08X}: stream={:08X} wait={} "
-                "ppFrame={:08X} node={:08X} result={:08X} lr={:08X}",
-                n, image_get, stream, wait_ms, frame_out, node,
+                "type={} res={} event={:08X} ppFrame={:08X} node={:08X} "
+                "result={:08X} lr={:08X}",
+                n, image_get, stream, wait_ms, image_type, resolution,
+                event_handle, frame_out, node,
                 static_cast<uint32_t>(context->r[3]),
                 static_cast<uint32_t>(context->lr));
-          }
-          if (n == 1) {
-            const uint32_t caller_pc = static_cast<uint32_t>(context->lr);
-            XELOGI(
-                "NUI image getter caller registers: r3={:08X} r4={:08X} "
-                "r5={:08X} r6={:08X} r7={:08X} r8={:08X} r9={:08X} "
-                "r10={:08X} r11={:08X} r12={:08X}",
-                static_cast<uint32_t>(context->r[3]),
-                static_cast<uint32_t>(context->r[4]),
-                static_cast<uint32_t>(context->r[5]),
-                static_cast<uint32_t>(context->r[6]),
-                static_cast<uint32_t>(context->r[7]),
-                static_cast<uint32_t>(context->r[8]),
-                static_cast<uint32_t>(context->r[9]),
-                static_cast<uint32_t>(context->r[10]),
-                static_cast<uint32_t>(context->r[11]),
-                static_cast<uint32_t>(context->r[12]));
-            uint32_t first_direct_call_target = 0;
-            for (uint32_t i = 0; i < 32; ++i) {
-              const uint32_t instruction_address =
-                  caller_pc + i * sizeof(uint32_t);
-              const auto* instruction_ptr =
-                  memory->TranslateVirtual<uint8_t*>(instruction_address);
-              if (!instruction_ptr) {
-                break;
-              }
-              const uint32_t instruction =
-                  xe::load_and_swap<uint32_t>(instruction_ptr);
-              XELOGI("NUI image getter caller code {:08X}: {:08X}",
-                     instruction_address, instruction);
-              if (!first_direct_call_target) {
-                first_direct_call_target =
-                    NuiDirectBranchTarget(instruction_address, instruction);
-              }
-            }
-            if (first_direct_call_target) {
-              XELOGI("NUI image first consumer call target: {:08X}",
-                     first_direct_call_target);
-              for (uint32_t i = 0; i < 96; ++i) {
-                const uint32_t instruction_address =
-                    first_direct_call_target + i * sizeof(uint32_t);
-                const auto* instruction_ptr =
-                    memory->TranslateVirtual<uint8_t*>(instruction_address);
-                if (!instruction_ptr) {
-                  break;
-                }
-                XELOGI("NUI image first consumer code {:08X}: {:08X}",
-                       instruction_address,
-                       xe::load_and_swap<uint32_t>(instruction_ptr));
-              }
-              FindAndPatchNuiD3DTextureRoutes(memory,
-                                              first_direct_call_target);
-            }
           }
           if (return_to_guest_lr()) {
             return true;
           }
+          return resume_after_hook_entry();
         }
       }
 
-      context->r[12] = context->lr;
-      ex->set_resume_pc(
-          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-      return true;
+      context->r[3] = 0x80070057u;
+      if (return_to_guest_lr()) {
+        return true;
+      }
+      return resume_after_hook_entry();
     }
   }
 
@@ -3512,189 +2544,37 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     if (nui_hook_fault && image_release && guest_pc == image_release) {
       const uint32_t stream = static_cast<uint32_t>(context->r[3]);
       const uint32_t frame = static_cast<uint32_t>(context->r[4]);
-      const uint32_t depth_node =
-          kernel::xam::GetNuiImageFrameNodeRawAddress();
-      const uint32_t color_node =
-          kernel::xam::GetNuiColorImageFrameNodeRawAddress();
-      const uint32_t mini_depth_node =
-          kernel::xam::GetNuiMiniDepthImageFrameNodeRawAddress();
-      const uint32_t depth_color_space_node =
-          kernel::xam::GetNuiDepthColorSpaceImageFrameNodeRawAddress();
-      if (frame && (frame == depth_node || frame == color_node ||
-                    frame == mini_depth_node ||
-                    frame == depth_color_space_node)) {
+      uint32_t image_type = 0;
+      uint32_t resolution = 0;
+      const bool is_emulated_stream =
+          NuiLookupEmulatedImageStream(stream, &image_type, &resolution,
+                                       nullptr);
+      if (is_emulated_stream &&
+          kernel::xam::IsNuiImageFrameNodeGuestAddressForType(frame,
+                                                              image_type)) {
         static std::atomic<uint32_t> release_calls{0};
         const uint32_t n =
             release_calls.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 16 || (n & (n - 1)) == 0) {
           XELOGW(
               "NUI image release #{} @ {:08X}: stream={:08X} frame={:08X} "
-              "skipped lr={:08X}",
-              n, image_release, stream, frame,
+              "type={} res={} skipped lr={:08X}",
+              n, image_release, stream, frame, image_type, resolution,
               static_cast<uint32_t>(context->lr));
-        }
-        if (n == 1) {
-          XELOGI(
-              "NUI image release caller registers: r3={:08X} r4={:08X} "
-              "r5={:08X} r6={:08X} r7={:08X} r8={:08X} r9={:08X} "
-              "r10={:08X} r11={:08X} r12={:08X}",
-              static_cast<uint32_t>(context->r[3]),
-              static_cast<uint32_t>(context->r[4]),
-              static_cast<uint32_t>(context->r[5]),
-              static_cast<uint32_t>(context->r[6]),
-              static_cast<uint32_t>(context->r[7]),
-              static_cast<uint32_t>(context->r[8]),
-              static_cast<uint32_t>(context->r[9]),
-              static_cast<uint32_t>(context->r[10]),
-              static_cast<uint32_t>(context->r[11]),
-              static_cast<uint32_t>(context->r[12]));
         }
         context->r[3] = 0;
         if (return_to_guest_lr()) {
           return true;
         }
+        return resume_after_hook_entry();
       }
 
-      context->r[12] = context->lr;
-      ex->set_resume_pc(
-          guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
-      return true;
-    }
-  }
-
-  if (nui_hook_fault) {
-    const auto* instr_ptr = memory->TranslateVirtual<uint8_t*>(guest_pc);
-    const uint32_t instr =
-        instr_ptr ? xe::load_and_swap<uint32_t>(instr_ptr) : 0;
-    const uint32_t op = instr >> 26;
-    const uint32_t rd = (instr >> 21) & 0x1F;
-    const uint32_t ra = (instr >> 16) & 0x1F;
-    const uint32_t rb = (instr >> 11) & 0x1F;
-    bool handled = false;
-    bool is_fpr = false;
-    bool update = false;
-    bool indexed = false;
-    int32_t disp = 0;
-
-    if (instr != kNuiFaultingLoadWord) {
-      switch (op) {
-        case 32:  // lwz
-        case 34:  // lbz
-        case 40:  // lhz
-        case 42:  // lha
-          handled = true;
-          break;
-        case 33:  // lwzu
-        case 35:  // lbzu
-        case 41:  // lhzu
-        case 43:  // lhau
-          handled = true;
-          update = true;
-          break;
-        case 48:  // lfs
-        case 50:  // lfd
-          handled = true;
-          is_fpr = true;
-          break;
-        case 49:  // lfsu
-        case 51:  // lfdu
-          handled = true;
-          is_fpr = true;
-          update = true;
-          break;
-        case 58:  // ld / ldu / lwa
-          handled = true;
-          update = (instr & 0x3) == 1;
-          disp = static_cast<int16_t>(instr & 0xFFFC);
-          break;
-        case 31:
-          indexed = true;
-          switch ((instr >> 1) & 0x3FF) {
-            case 23:   // lwzx
-            case 87:   // lbzx
-            case 279:  // lhzx
-            case 343:  // lhax
-            case 21:   // ldx
-              handled = true;
-              break;
-            case 55:   // lwzux
-            case 119:  // lbzux
-            case 311:  // lhzux
-            case 375:  // lhaux
-            case 53:   // ldux
-              handled = true;
-              update = true;
-              break;
-            case 535:  // lfsx
-            case 599:  // lfdx
-              handled = true;
-              is_fpr = true;
-              break;
-            case 567:  // lfsux
-            case 631:  // lfdux
-              handled = true;
-              is_fpr = true;
-              update = true;
-              break;
-          }
-          break;
-      }
-      if (handled && op != 58 && op != 31) {
-        disp = static_cast<int16_t>(instr & 0xFFFF);
-      }
-    }
-
-    if (handled) {
-      const uint64_t base = (ra == 0) ? 0 : context->r[ra];
-      const uint32_t ea = indexed
-                              ? static_cast<uint32_t>(base + context->r[rb])
-                              : static_cast<uint32_t>(base + disp);
-      if (ea < 0x10000u) {
-        if (is_fpr) {
-          context->f[rd] = 0.0;
-        } else {
-          context->r[rd] = 0;
-        }
-        if (update && ra != 0) {
-          context->r[ra] = ea;
-        }
-        static std::atomic<uint32_t> null_read_count{0};
-        const uint32_t n =
-            null_read_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 16 || (n & (n - 1)) == 0) {
-          XELOGW(
-              "Guest null-page read #{} @ {:08X}: instr={:08X} ea={:08X} "
-              "dest={}{} -> 0",
-              n, guest_pc, instr, ea, is_fpr ? "f" : "r", rd);
-        }
-        ex->set_resume_pc(
-            guest_function->MapGuestAddressToMachineCode(guest_pc + 4));
+      context->r[3] = 0x80070057u;
+      if (return_to_guest_lr()) {
         return true;
       }
+      return resume_after_hook_entry();
     }
-  }
-
-  // Null-page WRITE recovery. The null-read handler above only covers loads, so
-  // a STORE through a null pointer (e.g. DataArray::AddRef @0x82429D2C writing an
-  // incremented refcount through a null `this` — the gesture system dispatches a
-  // Kinect message whose DataArray is null) falls through to the Pause() below
-  // and freezes the whole emulator. Skip the offending store (all PPC ops are
-  // 4 bytes) and continue, mirroring the X360-like null-page behaviour.
-  if (ex->code() == Exception::Code::kAccessViolation &&
-      ex->access_violation_operation() ==
-          Exception::AccessViolationOperation::kWrite &&
-      ex->fault_address() < 0x10000u && guest_function) {
-    const uint32_t gpc =
-        guest_function->MapMachineCodeToGuestAddress(ex->pc());
-    static std::atomic<uint32_t> null_write_count{0};
-    const uint32_t n =
-        null_write_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 16 || (n & (n - 1)) == 0) {
-      XELOGW("Guest null-page write #{} @ {:08X}: addr={:016X} -> skipped", n,
-             gpc, ex->fault_address());
-    }
-    ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(gpc + 4));
-    return true;
   }
 
   // Within range. Pause the emulator and eat the exception.
@@ -4121,9 +3001,6 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   }
 
   InstallNuiSkeletonInjector(memory());
-  if (IsJustDance2019TitleId(title_id())) {
-    InstallJustDance2019NuiProbes(memory());
-  }
 
   auto main_thread = kernel_state_->LaunchModule(module);
   if (!main_thread) {
