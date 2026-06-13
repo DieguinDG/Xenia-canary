@@ -32,3 +32,22 @@ DEFINE_int32(xam_nui_skeleton_tracking_flags, 0,
              "Windows Kinect v1 SDK NuiSkeletonTrackingEnable flags. The "
              "default uses automatic tracking, matching the Xbox 360 NUI SDK.",
              "Kernel");
+DEFINE_bool(xam_nui_silhouette_segment, true,
+            "Background-remove the 640x480 silhouette depth buffer: keep depth "
+            "only where the Kinect marked a player (low 3 player-index bits "
+            "set), zero everywhere else. The Xbox NUI silhouette converter / "
+            "ps_mumo_silhouette shader paints whatever has depth, so without "
+            "this the whole room is drawn instead of just the dancer. Only "
+            "affects the silhouette buffer, not skeleton tracking. Disable to "
+            "feed the raw full-room depth.",
+            "Kernel");
+DEFINE_bool(xam_nui_drive_tracked_skeletons, true,
+            "Drive the Windows Kinect v1 SDK body segmentation the same way "
+            "the official Kinect SDK 'Segmentation' sample does: enable "
+            "TITLE_SETS_TRACKED_SKELETONS and, every skeleton frame, ask the "
+            "SDK to fully track the closest detected bodies. Full tracking is "
+            "what makes the depth+player stream carry the per-pixel player "
+            "index (body silhouette); without it player_pixels stays 0 and "
+            "titles get a whole-room silhouette instead of a body cutout. "
+            "Disable to fall back to pure automatic tracking.",
+            "Kernel");

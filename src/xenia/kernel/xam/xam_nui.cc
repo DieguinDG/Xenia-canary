@@ -34,6 +34,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_private.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/ui/imgui_dialog.h"
 #include "xenia/ui/imgui_drawer.h"
@@ -487,6 +488,9 @@ class KinectV1SkeletonRuntime {
     ResetDepthPlayerIndexRemap();
     skeleton_tracking_enabled_ = false;
     skeleton_tracking_flags_ = kNuiSkeletonTrackingAutomatic;
+    last_driven_tracked_ids_[0] = 0;
+    last_driven_tracked_ids_[1] = 0;
+    guest_set_tracked_skeletons_.store(false, std::memory_order_relaxed);
     latest_depth_valid_.store(false, std::memory_order_relaxed);
     pending_depth_timestamp_.store(0, std::memory_order_relaxed);
     pending_depth_frame_number_.store(0, std::memory_order_relaxed);
@@ -672,6 +676,9 @@ class KinectV1SkeletonRuntime {
     if (!EnsureStarted()) {
       return E_FAIL;
     }
+    // The title is driving its own skeleton selection; stop the host
+    // segmentation driver from fighting it.
+    guest_set_tracked_skeletons_.store(true, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(mutex_);
     return SetTrackedSkeletons(first_tracking_id, second_tracking_id);
   }
@@ -924,8 +931,16 @@ class KinectV1SkeletonRuntime {
 
   DWORD DefaultSkeletonTrackingFlags() const {
     const int32_t configured_flags = cvars::xam_nui_skeleton_tracking_flags;
-    return configured_flags >= 0 ? static_cast<DWORD>(configured_flags)
-                                 : kNuiSkeletonTrackingAutomatic;
+    DWORD flags = configured_flags >= 0 ? static_cast<DWORD>(configured_flags)
+                                        : kNuiSkeletonTrackingAutomatic;
+    // Host-driven body segmentation needs TITLE_SETS_TRACKED_SKELETONS so the
+    // per-frame NuiSkeletonSetTrackedSkeletons selection actually takes effect
+    // (in automatic mode the SDK ignores it). This mirrors the Kinect SDK
+    // "Segmentation" sample, which enables this exact flag.
+    if (cvars::xam_nui_drive_tracked_skeletons) {
+      flags |= kNuiSkeletonTrackingFlagTitleSetsTrackedSkeletons;
+    }
+    return flags;
   }
 
   HRESULT EnableSkeletonTracking(DWORD tracking_flags) {
@@ -1016,6 +1031,55 @@ class KinectV1SkeletonRuntime {
       }
     }
     return hr;
+  }
+
+  // Mirror the Kinect SDK "Segmentation" sample: every skeleton frame, pick the
+  // closest detected bodies (NUI detects bodies as position-only automatically;
+  // including those here) and ask the SDK to fully track them. Full skeletal
+  // tracking is what makes the depth+player stream carry the per-pixel player
+  // index used by titles to cut out the body silhouette. Without this the SDK
+  // leaves bodies position-only, player_pixels stays 0, and titles paint the
+  // whole room instead of the dancer. Runs on the skeleton poller thread.
+  void DriveTrackedSkeletons(const NuiSkeletonFrame& frame) {
+    if (!cvars::xam_nui_drive_tracked_skeletons ||
+        guest_set_tracked_skeletons_.load(std::memory_order_relaxed)) {
+      return;
+    }
+    uint32_t closest_ids[2] = {0, 0};
+    float closest_dist_sq[2] = {std::numeric_limits<float>::max(),
+                                std::numeric_limits<float>::max()};
+    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+      const auto& skeleton = frame.skeleton_data[i];
+      if (skeleton.tracking_state == kNuiSkeletonNotTracked ||
+          !skeleton.tracking_id) {
+        continue;
+      }
+      const float x = skeleton.position.x;
+      const float y = skeleton.position.y;
+      const float z = skeleton.position.z;
+      if (z <= 0.0f) {
+        continue;
+      }
+      const float dist_sq = x * x + y * y + z * z;
+      if (dist_sq < closest_dist_sq[0]) {
+        closest_dist_sq[1] = closest_dist_sq[0];
+        closest_ids[1] = closest_ids[0];
+        closest_dist_sq[0] = dist_sq;
+        closest_ids[0] = skeleton.tracking_id;
+      } else if (dist_sq < closest_dist_sq[1]) {
+        closest_dist_sq[1] = dist_sq;
+        closest_ids[1] = skeleton.tracking_id;
+      }
+    }
+    // Only re-issue the SDK call when the selection changes to avoid redundant
+    // calls (and log spam) every frame.
+    if (closest_ids[0] == last_driven_tracked_ids_[0] &&
+        closest_ids[1] == last_driven_tracked_ids_[1]) {
+      return;
+    }
+    last_driven_tracked_ids_[0] = closest_ids[0];
+    last_driven_tracked_ids_[1] = closest_ids[1];
+    SetTrackedSkeletons(closest_ids[0], closest_ids[1]);
   }
 
   void OpenDepthStream() {
@@ -1262,12 +1326,20 @@ class KinectV1SkeletonRuntime {
 
     uint32_t mapped_pixels = 0;
     uint32_t player_pixels = 0;
+    // The depth-in-color-space (type 4) frame is what titles overlay on the
+    // colour image to cut out the dancer (it is the player-mask source for the
+    // Just Dance silhouette). When segmenting, only map player pixels so the
+    // mask is the body, not the whole room.
+    const bool segment = cvars::xam_nui_silhouette_segment;
     for (uint32_t y = 0; y < kNuiDepthHeight; ++y) {
       for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
         const uint32_t source_index = y * kNuiDepthWidth + x;
         const uint16_t packed = depth[source_index];
         if (!(packed >> 3)) {
           continue;
+        }
+        if (segment && !(packed & kNuiImagePlayerIndexMask)) {
+          continue;  // background pixel -> excluded from the silhouette mask
         }
         const int32_t color_x = depth_to_color_coordinates_[source_index * 2];
         const int32_t color_y =
@@ -1629,6 +1701,143 @@ class KinectV1SkeletonRuntime {
     return true;
   }
 
+  // JD2019 GPU "fence" for the NUI depth path: gfxC+0x24AAC bit4 (mask 0x10). On
+  // real hardware the GPU command-0x55 completion handler (0x82B62200) sets it;
+  // Xenia never delivers that packet, so it stays 0 and the engine per-frame
+  // commit gate (0x82B53F18, needs bit4 SET) never runs the gfxC committer. We
+  // emulate it: SET on publish, CLEAR at the start of the next publish so the
+  // produce-side gate (needs bit4 CLEAR) can alternate. gfxC+0x24AB0 is the gfxC
+  // critsec MUTANT - do NOT touch it. Gated on gfxC != 0 and device+0x2988.
+  void DriveJd2019GfxFence(xe::Memory* memory, bool set) {
+    constexpr uint32_t kJdNuiDevice = 0x82FE3110u;
+    auto* gfxc_p = memory->TranslateVirtual<uint8_t*>(0x82FF1C84u);
+    if (!gfxc_p) {
+      return;
+    }
+    const uint32_t gfxc = xe::load_and_swap<uint32_t>(gfxc_p);
+    if (!gfxc) {
+      return;
+    }
+    auto* present_p = memory->TranslateVirtual<uint8_t*>(kJdNuiDevice + 0x2988u);
+    if (!present_p || !xe::load_and_swap<uint32_t>(present_p)) {
+      return;
+    }
+    auto* aa8 = memory->TranslateVirtual<uint8_t*>(gfxc + 0x24AA8u);
+    auto* aac = memory->TranslateVirtual<uint8_t*>(gfxc + 0x24AACu);
+    if (!aa8 || !aac) {
+      return;
+    }
+    const uint32_t bits = xe::load_and_swap<uint32_t>(aac);
+    if (set) {
+      xe::store_and_swap<uint32_t>(aa8, 2u);
+      xe::store_and_swap<uint32_t>(aac, bits | 0x10u);
+    } else {
+      xe::store_and_swap<uint32_t>(aa8, 0u);
+      xe::store_and_swap<uint32_t>(aac, bits & ~0x10u);
+    }
+  }
+
+  // Deliver a JD2019 depth frame to the guest's camera dispatcher. JD2019's
+  // per-stream producer (0x82B49590, which would issue cmd 0x1004 and fill
+  // device+0xA0) is STATICALLY DEAD CODE in the linked image, so the title can
+  // never self-drive its silhouette. Xenia synthesizes the transfer descriptor
+  // directly into device+0xA0 (exactly what 0x82B49590 would have written) and
+  // signals CONSUME (device+0x38) then PRODUCE (device+0x58). The guest
+  // consume->commit chain then runs untouched, so the silhouette TextureDyn
+  // creator (0x82B439B8) finally finds a ready gfxC entry. Self-guarded: only
+  // acts for the JD2019 title family with the camera marked ready (device+0x80)
+  // and the 640x480 + 384x240 depth buffers published; a safe no-op otherwise.
+  void SignalJd2019CameraDepthEvent(xe::Memory* memory) {
+    auto* state = kernel_state();
+    if (!state || !memory) {
+      return;
+    }
+    if ((state->title_id() & 0xFFFFFF00u) != 0x55530800u) {
+      return;  // only the Just Dance 2019 family (device struct @0x82FE3110)
+    }
+    constexpr uint32_t kJdNuiDevice = 0x82FE3110u;
+    auto* ready_p = memory->TranslateVirtual<uint8_t*>(kJdNuiDevice + 0x80u);
+    if (!ready_p || !xe::load_and_swap<uint32_t>(ready_p)) {
+      return;  // camera init not done yet
+    }
+    const uint32_t depth384 =
+        depth384_guest_addr_.load(std::memory_order_relaxed);  // 384x240/768
+    const uint32_t depth640 =
+        depth640_guest_addr_.load(std::memory_order_relaxed);  // 640x480/1280
+    if (!depth384 || !depth640) {
+      return;  // no real depth published yet
+    }
+
+    // Clear the previous frame's GPU fence (begin-of-submit).
+    DriveJd2019GfxFence(memory, false);
+
+    // Lazily allocate the persistent transfer descriptor (>=0x90 bytes).
+    uint32_t desc = jd2019_transfer_desc_addr_.load(std::memory_order_relaxed);
+    if (!desc) {
+      desc = memory->SystemHeapAlloc(0x90u);
+      if (!desc) {
+        return;
+      }
+      if (auto* dz = memory->TranslateVirtual<uint8_t*>(desc)) {
+        std::memset(dz, 0, 0x90u);
+      }
+      jd2019_transfer_desc_addr_.store(desc, std::memory_order_relaxed);
+      XELOGI("JD2019 NUI transfer DESC allocated at {:08X}", desc);
+    }
+    auto* d = memory->TranslateVirtual<uint8_t*>(desc);
+    if (!d) {
+      return;
+    }
+
+    // Fill DESC big-endian (mirrors what producer 0x82B49590 writes for DEPTH):
+    //  +0x00 flags 0xE4 (0x80 consumer gate, 0x20|0x40 NEW_FRAME, 0x04 always),
+    //  +0x04 must be >= 0, +0x48/+0x58/+0x5C/+0x60 timestamps, +0x64 the guest
+    //  depth buffer the consumer forwards (the converter reads it), +0x8C dst 0.
+    const uint32_t t =
+        jd2019_desc_timestamp_.fetch_add(1, std::memory_order_relaxed) + 1;
+    xe::store_and_swap<uint32_t>(d + 0x00, 0x000000E4u);
+    xe::store_and_swap<uint32_t>(d + 0x04, 0u);
+    xe::store_and_swap<uint32_t>(d + 0x48, t);
+    xe::store_and_swap<uint32_t>(d + 0x58, t);
+    xe::store_and_swap<uint32_t>(d + 0x5C, t);
+    xe::store_and_swap<uint32_t>(d + 0x60, t);
+    xe::store_and_swap<uint32_t>(d + 0x64, depth640);  // 640x480/1280 converter
+    xe::store_and_swap<uint32_t>(d + 0x8C, 0u);
+
+    // Publish device+0xA0 = desc (the sole field consume reads).
+    auto* a0 = memory->TranslateVirtual<uint8_t*>(kJdNuiDevice + 0xA0u);
+    const uint32_t prev_a0 = a0 ? xe::load_and_swap<uint32_t>(a0) : 0u;
+    if (a0) {
+      xe::store_and_swap<uint32_t>(a0, desc);
+    }
+
+    // SET the GPU fence so the engine per-frame commit gate runs.
+    DriveJd2019GfxFence(memory, true);
+
+    // Signal CONSUME (device+0x38): runs the consume chain + ENQUEUE that fills
+    // the active-stream ring (processed first, lower wait index).
+    auto* ev38 = memory->TranslateVirtual<uint8_t*>(kJdNuiDevice + 0x38u);
+    if (ev38 && xe::load_and_swap<uint32_t>(ev38)) {
+      xboxkrnl::xeKeSetEvent(reinterpret_cast<X_KEVENT*>(ev38), 1, 0);
+    }
+    // Signal PRODUCE (device+0x58): runs the produce handler that ALLOCATES the
+    // converter's working buffers from the just-enqueued ring entry. Without it
+    // the converter 0x82B94210 faults on an unallocated buffer.
+    auto* ev58 = memory->TranslateVirtual<uint8_t*>(kJdNuiDevice + 0x58u);
+    if (ev58 && xe::load_and_swap<uint32_t>(ev58)) {
+      xboxkrnl::xeKeSetEvent(reinterpret_cast<X_KEVENT*>(ev58), 1, 0);
+    }
+
+    static std::atomic<uint32_t> sig_log{0};
+    const uint32_t sn = sig_log.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (sn <= 12 || (sn & (sn - 1)) == 0) {
+      XELOGI(
+          "JD2019 depth inject #{} desc={:08X} prev[+0xA0]={:08X} "
+          "depth640={:08X} consumed_last={}",
+          sn, desc, prev_a0, depth640, (prev_a0 != desc) ? 1 : 0);
+    }
+  }
+
   void PublishDepthToGuest() {
     if (!latest_depth_valid_.load(std::memory_order_relaxed) ||
         !kernel_state()) {
@@ -1780,9 +1989,15 @@ class KinectV1SkeletonRuntime {
       std::memset(stride_row, 0, stride_width * sizeof(uint16_t));
       std::memset(depth_only_stride_row, 0,
                   stride_width * sizeof(uint16_t));
+      const bool segment = cvars::xam_nui_silhouette_segment;
       for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
-        const uint16_t packed = latest_depth_[y * kNuiDepthWidth + x];
-        const uint16_t depth_only = packed & ~uint16_t(0x7);
+        const uint16_t raw = latest_depth_[y * kNuiDepthWidth + x];
+        const uint16_t depth_only = raw & ~uint16_t(0x7);
+        // The depth+player (type 0) buffer doubles as the player-mask source for
+        // the silhouette. When segmenting, drop background pixels so the mask is
+        // the body, not the whole room; the depth-only buffer keeps full depth.
+        const uint16_t packed =
+            (segment && !(raw & uint16_t(kNuiImagePlayerIndexMask))) ? 0 : raw;
         flat_row[x * 2] = static_cast<uint8_t>(packed >> 8);
         flat_row[x * 2 + 1] = static_cast<uint8_t>(packed & 0xFF);
         stride_row[x * 2] = static_cast<uint8_t>(packed >> 8);
@@ -1830,6 +2045,52 @@ class KinectV1SkeletonRuntime {
             const uint16_t packed = latest_depth_[y * kNuiDepthWidth + x];
             title_row[x * 2] = static_cast<uint8_t>(packed >> 8);
             title_row[x * 2 + 1] = static_cast<uint8_t>(packed & 0xFF);
+          }
+        }
+      }
+    }
+    // Dense 640x480 / 1280-pitch depth+player buffer for the Just Dance 2019
+    // silhouette converter (0x82B94210), which walks 0x96000 bytes (1280 * 480).
+    // Nearest-neighbor 2x upscale of the 320x240 source, big-endian USHORT
+    // (depth_mm<<3)|player like the other depth buffers. Over-allocate one extra
+    // row-group (0x2000) so the converter's trailing 128-bit reads stay in
+    // bounds. Title-agnostic: any consumer of a color-resolution depth map works.
+    {
+      constexpr uint32_t kBigW = 640u;
+      constexpr uint32_t kBigH = 480u;
+      constexpr uint32_t kBigBytes = kBigW * kBigH * sizeof(uint16_t);  // 0x96000
+      uint32_t addr640 = depth640_guest_addr_.load(std::memory_order_relaxed);
+      if (!addr640) {
+        addr640 = memory->SystemHeapAlloc(kBigBytes + 0x2000u);
+        if (addr640) {
+          depth640_guest_addr_.store(addr640, std::memory_order_relaxed);
+          XELOGI(
+              "Kinect v1 silhouette depth (640x480, 1280 pitch, {:X} bytes) at "
+              "{:08X}",
+              kBigBytes, addr640);
+        }
+      }
+      auto* d640 =
+          addr640 ? memory->TranslateVirtual<uint8_t*>(addr640) : nullptr;
+      if (d640) {
+        // Background removal: the Xbox NUI silhouette converter /
+        // ps_mumo_silhouette shader paints every pixel that carries depth, so a
+        // full-room depth map shows the whole room. Real hardware hands the
+        // converter pre-segmented depth (zero outside the player). Keep depth
+        // only where the player-index bits (low 3) are set; zero elsewhere.
+        const bool segment = cvars::xam_nui_silhouette_segment;
+        std::memset(d640, 0, kBigBytes + 0x2000u);
+        for (uint32_t y = 0; y < kBigH; ++y) {
+          uint8_t* row = d640 + y * kBigW * sizeof(uint16_t);  // 1280-byte pitch
+          const uint32_t sy = y >> 1;                          // 480 -> 240
+          for (uint32_t x = 0; x < kBigW; ++x) {
+            uint16_t v =
+                latest_depth_[sy * kNuiDepthWidth + (x >> 1)];  // 640 -> 320
+            if (segment && !(v & uint16_t(kNuiImagePlayerIndexMask))) {
+              v = 0;  // not a player pixel -> remove from the silhouette
+            }
+            row[x * 2] = static_cast<uint8_t>(v >> 8);
+            row[x * 2 + 1] = static_cast<uint8_t>(v & 0xFF);
           }
         }
       }
@@ -1897,6 +2158,9 @@ class KinectV1SkeletonRuntime {
         std::memory_order_release);
     depth_guest_valid_.store(true, std::memory_order_release);
     SignalImageFrameEvent();
+    // Drive JD2019's silhouette dispatcher with this freshly published depth
+    // frame (self-gated; a no-op for every other title).
+    SignalJd2019CameraDepthEvent(memory);
   }
 
   static void CopyColorWithViewArea(const std::vector<uint8_t>& source,
@@ -2124,6 +2388,10 @@ class KinectV1SkeletonRuntime {
         best_skeleton_index = i;
       }
     }
+
+    // Ask the SDK to fully track (and therefore segment) the closest detected
+    // bodies. This is what populates the depth player index / body silhouette.
+    DriveTrackedSkeletons(frame);
 
     X_NUI_SKELETON_FRAME guest_frame = {};
     PublishDepthPlayerIndexRemap(frame, best_tracking_id);
@@ -2414,6 +2682,12 @@ class KinectV1SkeletonRuntime {
   bool started_ = false;
   bool skeleton_tracking_enabled_ = false;
   DWORD skeleton_tracking_flags_ = kNuiSkeletonTrackingAutomatic;
+  // Last body selection pushed to NuiSkeletonSetTrackedSkeletons by the host
+  // segmentation driver. Touched only on the skeleton poller thread.
+  uint32_t last_driven_tracked_ids_[2] = {0, 0};
+  // Set once a title drives skeleton selection itself, so the host segmentation
+  // driver backs off and defers to the title's choice.
+  std::atomic_bool guest_set_tracked_skeletons_ = false;
   std::atomic_bool poller_running_ = false;
   std::atomic_bool color_poller_running_ = false;
   std::atomic<uint32_t> skeleton_no_data_count_ = 0;
@@ -2451,6 +2725,14 @@ class KinectV1SkeletonRuntime {
   std::atomic<uint32_t> mini_depth_guest_addr_ = 0;
   std::atomic<uint32_t> mini128_depth_guest_addr_ = 0;
   std::atomic<uint32_t> mini128_depth_only_guest_addr_ = 0;
+  // 640x480, 1280-byte pitch (0x96000 bytes) big-endian USHORT depth+player
+  // buffer. This is the dense buffer Just Dance 2019's silhouette converter
+  // (0x82B94210) walks via the synthesized transfer descriptor desc+0x64. Any
+  // title that wants a full-color-resolution depth+player map can also use it.
+  std::atomic<uint32_t> depth640_guest_addr_ = 0;
+  // Persistent JD2019 NUI transfer descriptor synthesized into device+0xA0.
+  std::atomic<uint32_t> jd2019_transfer_desc_addr_ = 0;
+  std::atomic<uint32_t> jd2019_desc_timestamp_ = 0;
   mutable std::mutex latest_color_mutex_;
   std::vector<uint8_t> latest_color_;
   std::atomic_bool latest_color_valid_ = false;

@@ -18,5 +18,7 @@ DECLARE_bool(xam_nui_use_real_kinect);
 DECLARE_string(xam_nui_backend);
 DECLARE_int32(xam_nui_initial_skeleton_wait_ms);
 DECLARE_int32(xam_nui_skeleton_tracking_flags);
+DECLARE_bool(xam_nui_drive_tracked_skeletons);
+DECLARE_bool(xam_nui_silhouette_segment);
 
 #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
