@@ -40,7 +40,9 @@
 #include "xenia/base/system.h"
 #include "xenia/cpu/backend/code_cache.h"
 #include "xenia/cpu/backend/null_backend.h"
+#include "xenia/cpu/function.h"
 #include "xenia/cpu/cpu_flags.h"
+#include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
@@ -205,6 +207,21 @@ std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
     g_nui_d3d_texture_unlock_calls{};
 std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
     g_nui_d3d_texture_unlock_targets{};
+
+void NuiSkeletonGetNextFrameTrampoline(cpu::ppc::PPCContext* context,
+                                       kernel::KernelState* kernel_state);
+void NuiSkeletonTrackingEnableTrampoline(cpu::ppc::PPCContext* context,
+                                         kernel::KernelState* kernel_state);
+void NuiSkeletonSetTrackedSkeletonsTrampoline(
+    cpu::ppc::PPCContext* context, kernel::KernelState* kernel_state);
+void NuiSetFrameEndEventTrampoline(cpu::ppc::PPCContext* context,
+                                   kernel::KernelState* kernel_state);
+void NuiImageStreamOpenTrampoline(cpu::ppc::PPCContext* context,
+                                  kernel::KernelState* kernel_state);
+void NuiImageStreamGetNextFrameTrampoline(cpu::ppc::PPCContext* context,
+                                          kernel::KernelState* kernel_state);
+void NuiImageStreamReleaseFrameTrampoline(cpu::ppc::PPCContext* context,
+                                          kernel::KernelState* kernel_state);
 
 bool NuiScanRangeReadable(Memory* memory, uint32_t address, uint32_t size) {
   if (!memory || !size || address > UINT32_MAX - (size - 1)) {
@@ -677,30 +694,113 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
   return false;
 }
 
-bool PatchNuiHookEntry(Memory* memory, uint32_t entry, const char* what) {
+bool PatchNuiFaultingHookEntry(Memory* memory, uint32_t entry,
+                               const char* what) {
   auto* heap = memory->LookupHeap(entry);
   if (!heap) {
     return false;
   }
   const uint32_t page_size = heap->page_size();
   const uint32_t page = entry & ~(page_size - 1);
+  uint32_t old_protect = kMemoryProtectRead;
   if (!heap->Protect(page, page_size,
-                     kMemoryProtectRead | kMemoryProtectWrite)) {
+                     kMemoryProtectRead | kMemoryProtectWrite, &old_protect)) {
     XELOGW("NUI {}: cannot make {:08X} writable; skipped", what, entry);
     return false;
   }
   auto* code = memory->TranslateVirtual<uint8_t*>(entry);
   const uint32_t original = xe::load_and_swap<uint32_t>(code);
   if (original != 0x7D8802A6u) {
-    heap->Protect(page, page_size, kMemoryProtectRead);
+    heap->Protect(page, page_size, old_protect);
     XELOGW("NUI {}: unexpected first instr {:08X} @ {:08X}; skipped", what,
            original, entry);
     return false;
   }
   xe::store_and_swap<uint32_t>(code, kNuiFaultingLoadWord);
-  heap->Protect(page, page_size, kMemoryProtectRead);
-  XELOGW("NUI {} installed @ {:08X}", what, entry);
+  heap->Protect(page, page_size, old_protect);
+  XELOGW("NUI {} fault hook installed @ {:08X}", what, entry);
   return true;
+}
+
+uint32_t NuiPpcLis(uint32_t reg, uint32_t value) {
+  return 0x3C000000u | ((reg & 31u) << 21) | ((value >> 16) & 0xFFFFu);
+}
+
+uint32_t NuiPpcOri(uint32_t ra, uint32_t rs, uint32_t value) {
+  return 0x60000000u | ((rs & 31u) << 21) | ((ra & 31u) << 16) |
+         (value & 0xFFFFu);
+}
+
+bool PatchNuiHookEntry(Memory* memory, uint32_t entry, uint32_t trampoline,
+                       const char* what) {
+  auto* heap = memory->LookupHeap(entry);
+  if (!heap || !trampoline) {
+    return false;
+  }
+  const uint32_t page_size = heap->page_size();
+  constexpr uint32_t kPatchSize = 4 * sizeof(uint32_t);
+  if ((entry & (page_size - 1)) > page_size - kPatchSize) {
+    XELOGW("NUI {}: {:08X} crosses a page; skipped", what, entry);
+    return false;
+  }
+  const uint32_t page = entry & ~(page_size - 1);
+  uint32_t old_protect = kMemoryProtectRead;
+  if (!heap->Protect(page, page_size,
+                     kMemoryProtectRead | kMemoryProtectWrite, &old_protect)) {
+    XELOGW("NUI {}: cannot make {:08X} writable; skipped", what, entry);
+    return false;
+  }
+
+  auto* code = memory->TranslateVirtual<uint8_t*>(entry);
+  const uint32_t original = xe::load_and_swap<uint32_t>(code);
+  if (original != 0x7D8802A6u) {
+    heap->Protect(page, page_size, old_protect);
+    XELOGW("NUI {}: unexpected first instr {:08X} @ {:08X}; skipped", what,
+           original, entry);
+    return false;
+  }
+
+  xe::store_and_swap<uint32_t>(code + 0x00, NuiPpcLis(12, trampoline));
+  xe::store_and_swap<uint32_t>(code + 0x04, NuiPpcOri(12, 12, trampoline));
+  xe::store_and_swap<uint32_t>(code + 0x08, 0x7D8903A6u);  // mtctr r12
+  xe::store_and_swap<uint32_t>(code + 0x0C, 0x4E800420u);  // bctr
+  heap->Protect(page, page_size, old_protect);
+  XELOGW("NUI {} trampoline installed @ {:08X} -> {:08X}", what, entry,
+         trampoline);
+  return true;
+}
+
+uint32_t GenerateNuiStaticTrampoline(
+    Emulator* emulator, const char* name,
+    cpu::GuestFunction::ExternHandler handler) {
+  if (!emulator || !emulator->kernel_state()) {
+    return 0;
+  }
+  auto xam =
+      emulator->kernel_state()->GetKernelModule<kernel::xam::XamModule>(
+          "xam.xex");
+  if (!xam) {
+    XELOGW("NUI {}: xam.xex unavailable for trampoline generation", name);
+    return 0;
+  }
+  const uint32_t trampoline =
+      xam->GenerateStaticTrampoline(fmt::format("NUI_{}", name), handler);
+  if (!trampoline) {
+    XELOGW("NUI {}: trampoline generation failed", name);
+  }
+  return trampoline;
+}
+
+bool PatchNuiSdkFunction(Emulator* emulator, Memory* memory, uint32_t entry,
+                         const char* name,
+                         cpu::GuestFunction::ExternHandler handler,
+                         const char* what) {
+  const uint32_t trampoline =
+      GenerateNuiStaticTrampoline(emulator, name, handler);
+  if (trampoline && PatchNuiHookEntry(memory, entry, trampoline, what)) {
+    return true;
+  }
+  return PatchNuiFaultingHookEntry(memory, entry, what);
 }
 
 uint32_t NuiDirectBranchTarget(uint32_t address, uint32_t instruction) {
@@ -914,7 +1014,8 @@ void ResetNuiStaticInjectorState() {
   }
 }
 
-void InstallNuiSkeletonInjector(Memory* memory) {
+void InstallNuiStaticSdkHooks(Emulator* emulator) {
+  Memory* memory = emulator ? emulator->memory() : nullptr;
   if (!memory) {
     return;
   }
@@ -929,7 +1030,9 @@ void InstallNuiSkeletonInjector(Memory* memory) {
     XELOGW("NUI skeleton injector: NuiSkeletonGetNextFrame signature not found");
     return;
   }
-  if (PatchNuiHookEntry(memory, getter, "skeleton injector")) {
+  if (PatchNuiSdkFunction(emulator, memory, getter, "NuiSkeletonGetNextFrame",
+                          NuiSkeletonGetNextFrameTrampoline,
+                          "skeleton injector")) {
     g_nui_skeleton_get_next_frame_hook.store(getter,
                                              std::memory_order_relaxed);
   }
@@ -939,19 +1042,25 @@ void InstallNuiSkeletonInjector(Memory* memory) {
   uint32_t image_release = 0;
   if (FindNuiImageStreamLayout(memory, getter, scan_range, &image_open,
                                &image_get, &image_release)) {
-    if (PatchNuiHookEntry(memory, image_open,
-                          "image stream open (NuiImageStreamOpen)")) {
+    if (PatchNuiSdkFunction(emulator, memory, image_open,
+                            "NuiImageStreamOpen",
+                            NuiImageStreamOpenTrampoline,
+                            "image stream open (NuiImageStreamOpen)")) {
       g_nui_image_stream_open_hook.store(image_open,
                                          std::memory_order_relaxed);
     }
-    if (PatchNuiHookEntry(memory, image_get,
-                          "image stream getter (NuiImageStreamGetNextFrame)")) {
+    if (PatchNuiSdkFunction(
+            emulator, memory, image_get, "NuiImageStreamGetNextFrame",
+            NuiImageStreamGetNextFrameTrampoline,
+            "image stream getter (NuiImageStreamGetNextFrame)")) {
       g_nui_image_stream_get_next_frame_hook.store(
           image_get, std::memory_order_relaxed);
       FindAndPatchStaticNuiD3DTextureRoutes(memory, image_get, scan_range);
     }
-    if (PatchNuiHookEntry(memory, image_release,
-                          "image stream release (NuiImageStreamReleaseFrame)")) {
+    if (PatchNuiSdkFunction(
+            emulator, memory, image_release, "NuiImageStreamReleaseFrame",
+            NuiImageStreamReleaseFrameTrampoline,
+            "image stream release (NuiImageStreamReleaseFrame)")) {
       g_nui_image_stream_release_frame_hook.store(
           image_release, std::memory_order_relaxed);
     }
@@ -965,8 +1074,10 @@ void InstallNuiSkeletonInjector(Memory* memory) {
     XELOGW(
         "NUI skeleton injector: NuiSkeletonTrackingEnable signature not found "
         "(event-driven titles may fall back to the getter's wait timeout)");
-  } else if (PatchNuiHookEntry(memory, tracking_enable,
-                               "skeleton event capture")) {
+  } else if (PatchNuiSdkFunction(emulator, memory, tracking_enable,
+                                 "NuiSkeletonTrackingEnable",
+                                 NuiSkeletonTrackingEnableTrampoline,
+                                 "skeleton event capture")) {
     g_nui_skeleton_tracking_enable_hook.store(tracking_enable,
                                               std::memory_order_relaxed);
   }
@@ -975,8 +1086,10 @@ void InstallNuiSkeletonInjector(Memory* memory) {
       FindNuiSkeletonSetTrackedSkeletons(memory, scan_range);
   if (!set_tracked) {
     XELOGW("NUI NuiSkeletonSetTrackedSkeletons signature not found");
-  } else if (PatchNuiHookEntry(memory, set_tracked,
-                               "title skeleton selection")) {
+  } else if (PatchNuiSdkFunction(emulator, memory, set_tracked,
+                                 "NuiSkeletonSetTrackedSkeletons",
+                                 NuiSkeletonSetTrackedSkeletonsTrampoline,
+                                 "title skeleton selection")) {
     g_nui_skeleton_set_tracked_hook.store(set_tracked,
                                           std::memory_order_relaxed);
   }
@@ -985,8 +1098,10 @@ void InstallNuiSkeletonInjector(Memory* memory) {
       FindNuiSetFrameEndEvent(memory, scan_range);
   if (!frame_end_event) {
     XELOGW("NUI NuiSetFrameEndEvent signature not found");
-  } else if (PatchNuiHookEntry(memory, frame_end_event,
-                               "frame-end event capture")) {
+  } else if (PatchNuiSdkFunction(emulator, memory, frame_end_event,
+                                 "NuiSetFrameEndEvent",
+                                 NuiSetFrameEndEventTrampoline,
+                                 "frame-end event capture")) {
     g_nui_set_frame_end_event_hook.store(frame_end_event,
                                          std::memory_order_relaxed);
   }
@@ -1101,7 +1216,274 @@ bool NuiWaitForEmulatedImageFrame(uint32_t handle, uint32_t image_type,
   return false;
 }
 
+Memory* NuiKernelMemory(kernel::KernelState* kernel_state) {
+  return kernel_state ? kernel_state->memory() : nullptr;
+}
+
+void NuiBackoffHotSkeletonNoDataPoll(cpu::ppc::PPCContext* context,
+                                     uint32_t wait_ms, uint32_t frame_ptr,
+                                     uint32_t result) {
+  thread_local uint32_t last_lr = 0;
+  thread_local uint32_t last_frame_ptr = 0;
+  thread_local uint32_t no_data_streak = 0;
+
+  if (!context || wait_ms != 0 || result != kNuiFrameNoData) {
+    last_lr = 0;
+    last_frame_ptr = 0;
+    no_data_streak = 0;
+    return;
+  }
+
+  const uint32_t lr = static_cast<uint32_t>(context->lr);
+  if (lr != last_lr || frame_ptr != last_frame_ptr) {
+    last_lr = lr;
+    last_frame_ptr = frame_ptr;
+    no_data_streak = 1;
+    return;
+  }
+
+  ++no_data_streak;
+  if (no_data_streak >= 1024) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+uint32_t HandleNuiSkeletonGetNextFrame(cpu::ppc::PPCContext* context,
+                                       Memory* memory) {
+  if (!context || !memory) {
+    return 0x80070057u;
+  }
+  const uint32_t wait_ms = static_cast<uint32_t>(context->r[3]);
+  const uint32_t frame_ptr = static_cast<uint32_t>(context->r[4]);
+  const bool valid_arguments =
+      wait_ms <= kNuiMaximumWaitMilliseconds &&
+      NuiScanRangeWritable(memory, frame_ptr, kNuiSkeletonFrameSize);
+  const bool injected =
+      valid_arguments &&
+      kernel::xam::WriteNuiSkeletonFrameToGuest(frame_ptr, wait_ms);
+
+  static std::atomic<uint32_t> getter_calls{0};
+  const uint32_t n = getter_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 16 || (n & (n - 1)) == 0) {
+    XELOGW(
+        "NUI skeleton getter #{} @ {:08X}: wait={} frame={:08X} "
+        "injected={} state={} tracked={} engaged_id={} lr={:08X}",
+        n, g_nui_skeleton_get_next_frame_hook.load(std::memory_order_relaxed),
+        wait_ms, frame_ptr, injected ? 1 : 0,
+        kernel::xam::GetNuiInjectionState(),
+        kernel::xam::GetNuiTrackedSkeletonCount(),
+        kernel::xam::GetEngagedNuiTrackingId(),
+        static_cast<uint32_t>(context->lr));
+  }
+  const uint32_t result =
+      valid_arguments ? (injected ? 0u : kNuiFrameNoData) : 0x80070057u;
+  if (injected) {
+    kernel::xam::ResetNuiSkeletonFrameEvent();
+  }
+  NuiBackoffHotSkeletonNoDataPoll(context, wait_ms, frame_ptr, result);
+  return result;
+}
+
+uint32_t HandleNuiSkeletonTrackingEnable(cpu::ppc::PPCContext* context) {
+  if (!context) {
+    return 0x80070057u;
+  }
+  const uint32_t event_handle = static_cast<uint32_t>(context->r[3]);
+  const uint32_t flags = static_cast<uint32_t>(context->r[4]);
+  const uint32_t result =
+      kernel::xam::ConfigureNuiSkeletonTracking(event_handle, flags);
+  static std::atomic<uint32_t> enable_calls{0};
+  const uint32_t n = enable_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8 || (n & (n - 1)) == 0) {
+    XELOGW(
+        "NUI skeleton tracking enable #{} @ {:08X}: hEvent={:08X} "
+        "flags={:08X}",
+        n, g_nui_skeleton_tracking_enable_hook.load(std::memory_order_relaxed),
+        event_handle, flags);
+  }
+  return result;
+}
+
+uint32_t HandleNuiSkeletonSetTrackedSkeletons(cpu::ppc::PPCContext* context) {
+  if (!context) {
+    return 0x80070057u;
+  }
+  const uint32_t tracking_ids_ptr = static_cast<uint32_t>(context->r[3]);
+  return kernel::xam::ConfigureNuiTrackedSkeletons(tracking_ids_ptr);
+}
+
+uint32_t HandleNuiSetFrameEndEvent(cpu::ppc::PPCContext* context) {
+  if (!context) {
+    return 0x80070057u;
+  }
+  const uint32_t event_handle = static_cast<uint32_t>(context->r[3]);
+  const uint32_t flags = static_cast<uint32_t>(context->r[4]);
+  return kernel::xam::ConfigureNuiFrameEndEvent(event_handle, flags);
+}
+
+uint32_t HandleNuiImageStreamOpen(cpu::ppc::PPCContext* context,
+                                  Memory* memory) {
+  if (!context || !memory) {
+    return 0x80070057u;
+  }
+  const uint32_t image_type = static_cast<uint32_t>(context->r[3]);
+  const uint32_t resolution = static_cast<uint32_t>(context->r[4]);
+  const uint32_t frame_flags = static_cast<uint32_t>(context->r[5]);
+  const uint32_t frame_limit = static_cast<uint32_t>(context->r[6]);
+  const uint32_t event_handle = static_cast<uint32_t>(context->r[7]);
+  const uint32_t stream_out = static_cast<uint32_t>(context->r[8]);
+  const bool valid_arguments =
+      NuiIsSupportedImageStream(image_type, resolution) && frame_limit &&
+      frame_limit <= kNuiImageStreamFrameLimitMaximum &&
+      !(frame_flags & ~kNuiImageStreamFlagSuppressNoFrameData) &&
+      NuiScanRangeWritable(memory, stream_out, sizeof(uint32_t));
+
+  static std::atomic<uint32_t> open_calls{0};
+  const uint32_t n = open_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 16 || (n & (n - 1)) == 0 || valid_arguments) {
+    XELOGW(
+        "NUI image open #{} @ {:08X}: type={} res={} flags={:08X} "
+        "limit={} event={:08X} out={:08X} emulated={}",
+        n, g_nui_image_stream_open_hook.load(std::memory_order_relaxed),
+        image_type, resolution, frame_flags, frame_limit, event_handle,
+        stream_out, valid_arguments ? 1 : 0);
+  }
+
+  if (!valid_arguments) {
+    return 0x80070057u;
+  }
+  auto* p = memory->TranslateVirtual<uint8_t*>(stream_out);
+  if (!p) {
+    return 0x80070057u;
+  }
+  const uint32_t stream_handle = NuiRegisterEmulatedImageStream(
+      image_type, resolution, frame_flags, frame_limit, event_handle);
+  xe::store_and_swap<uint32_t>(p, stream_handle);
+  if (NuiIsColorImageType(image_type)) {
+    kernel::xam::SetNuiColorFrameEvent(event_handle);
+  } else {
+    kernel::xam::SetNuiImageFrameEvent(event_handle);
+  }
+  return 0;
+}
+
+uint32_t HandleNuiImageStreamGetNextFrame(cpu::ppc::PPCContext* context,
+                                          Memory* memory) {
+  if (!context || !memory) {
+    return 0x80070057u;
+  }
+  const uint32_t stream = static_cast<uint32_t>(context->r[3]);
+  const uint32_t wait_ms = static_cast<uint32_t>(context->r[4]);
+  const uint32_t frame_out = static_cast<uint32_t>(context->r[5]);
+  uint32_t image_type = 0;
+  uint32_t resolution = 0;
+  uint32_t event_handle = 0;
+  const bool is_emulated_stream =
+      NuiLookupEmulatedImageStream(stream, &image_type, &resolution,
+                                   &event_handle);
+
+  uint32_t node = 0;
+  uint32_t result = 0x80070057u;
+  if (is_emulated_stream &&
+      NuiScanRangeWritable(memory, frame_out, sizeof(uint32_t)) &&
+      wait_ms <= kNuiMaximumWaitMilliseconds) {
+    kernel::xam::ResetNuiFrameEvent(event_handle);
+    node = NuiWaitForEmulatedImageFrame(stream, image_type, wait_ms)
+               ? kernel::xam::GetNuiImageFrameNodeGuestAddress(image_type,
+                                                               resolution)
+               : 0;
+    if (auto* p = memory->TranslateVirtual<uint8_t*>(frame_out)) {
+      xe::store_and_swap<uint32_t>(p, node);
+      result = node ? 0u : kNuiFrameNoData;
+    }
+  }
+
+  static std::atomic<uint32_t> get_calls{0};
+  const uint32_t n = get_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 16 || (n & (n - 1)) == 0) {
+    XELOGW(
+        "NUI image getter #{} @ {:08X}: stream={:08X} wait={} "
+        "type={} res={} event={:08X} ppFrame={:08X} node={:08X} "
+        "result={:08X} lr={:08X}",
+        n,
+        g_nui_image_stream_get_next_frame_hook.load(std::memory_order_relaxed),
+        stream, wait_ms, image_type, resolution, event_handle, frame_out, node,
+        result, static_cast<uint32_t>(context->lr));
+  }
+  return result;
+}
+
+uint32_t HandleNuiImageStreamReleaseFrame(cpu::ppc::PPCContext* context) {
+  if (!context) {
+    return 0x80070057u;
+  }
+  const uint32_t stream = static_cast<uint32_t>(context->r[3]);
+  const uint32_t frame = static_cast<uint32_t>(context->r[4]);
+  uint32_t image_type = 0;
+  uint32_t resolution = 0;
+  const bool is_emulated_stream =
+      NuiLookupEmulatedImageStream(stream, &image_type, &resolution, nullptr);
+  if (!is_emulated_stream ||
+      !kernel::xam::IsNuiImageFrameNodeGuestAddressForType(frame,
+                                                           image_type)) {
+    return 0x80070057u;
+  }
+
+  static std::atomic<uint32_t> release_calls{0};
+  const uint32_t n = release_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 16 || (n & (n - 1)) == 0) {
+    XELOGW(
+        "NUI image release #{} @ {:08X}: stream={:08X} frame={:08X} "
+        "type={} res={} skipped lr={:08X}",
+        n, g_nui_image_stream_release_frame_hook.load(std::memory_order_relaxed),
+        stream, frame, image_type, resolution, static_cast<uint32_t>(context->lr));
+  }
+  return 0;
+}
+
+void NuiSkeletonGetNextFrameTrampoline(cpu::ppc::PPCContext* context,
+                                       kernel::KernelState* kernel_state) {
+  context->r[3] = HandleNuiSkeletonGetNextFrame(
+      context, NuiKernelMemory(kernel_state));
+}
+
+void NuiSkeletonTrackingEnableTrampoline(cpu::ppc::PPCContext* context,
+                                         kernel::KernelState*) {
+  context->r[3] = HandleNuiSkeletonTrackingEnable(context);
+}
+
+void NuiSkeletonSetTrackedSkeletonsTrampoline(
+    cpu::ppc::PPCContext* context, kernel::KernelState*) {
+  context->r[3] = HandleNuiSkeletonSetTrackedSkeletons(context);
+}
+
+void NuiSetFrameEndEventTrampoline(cpu::ppc::PPCContext* context,
+                                   kernel::KernelState*) {
+  context->r[3] = HandleNuiSetFrameEndEvent(context);
+}
+
+void NuiImageStreamOpenTrampoline(cpu::ppc::PPCContext* context,
+                                  kernel::KernelState* kernel_state) {
+  context->r[3] =
+      HandleNuiImageStreamOpen(context, NuiKernelMemory(kernel_state));
+}
+
+void NuiImageStreamGetNextFrameTrampoline(cpu::ppc::PPCContext* context,
+                                          kernel::KernelState* kernel_state) {
+  context->r[3] = HandleNuiImageStreamGetNextFrame(
+      context, NuiKernelMemory(kernel_state));
+}
+
+void NuiImageStreamReleaseFrameTrampoline(
+    cpu::ppc::PPCContext* context, kernel::KernelState*) {
+  context->r[3] = HandleNuiImageStreamReleaseFrame(context);
+}
+
 }  // namespace
+
+void Emulator::InstallNuiSkeletonInjector() {
+  InstallNuiStaticSdkHooks(this);
+}
 
 Emulator::GameConfigLoadCallback::GameConfigLoadCallback(Emulator& emulator)
     : emulator_(emulator) {
@@ -2317,34 +2699,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     const uint32_t getter =
         g_nui_skeleton_get_next_frame_hook.load(std::memory_order_relaxed);
     if (nui_hook_fault && getter && guest_pc == getter) {
-      const uint32_t wait_ms = static_cast<uint32_t>(context->r[3]);
-      const uint32_t frame_ptr = static_cast<uint32_t>(context->r[4]);
-      const bool valid_arguments =
-          wait_ms <= kNuiMaximumWaitMilliseconds &&
-          NuiScanRangeWritable(memory, frame_ptr, kNuiSkeletonFrameSize);
-      const bool injected =
-          valid_arguments &&
-          kernel::xam::WriteNuiSkeletonFrameToGuest(frame_ptr, wait_ms);
-
-      static std::atomic<uint32_t> getter_calls{0};
-      const uint32_t n =
-          getter_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 16 || (n & (n - 1)) == 0) {
-        XELOGW(
-            "NUI skeleton getter #{} @ {:08X}: wait={} frame={:08X} "
-            "injected={} state={} tracked={} engaged_id={} lr={:08X}",
-            n, getter, wait_ms, frame_ptr, injected ? 1 : 0,
-            kernel::xam::GetNuiInjectionState(),
-            kernel::xam::GetNuiTrackedSkeletonCount(),
-            kernel::xam::GetEngagedNuiTrackingId(),
-            static_cast<uint32_t>(context->lr));
-      }
-      if (valid_arguments) {
-        kernel::xam::ResetNuiSkeletonFrameEvent();
-      }
-
-      context->r[3] =
-          valid_arguments ? (injected ? 0u : kNuiFrameNoData) : 0x80070057u;
+      context->r[3] = HandleNuiSkeletonGetNextFrame(context, memory);
       if (return_to_guest_lr()) {
         return true;
       }
@@ -2357,20 +2712,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     const uint32_t tracking_enable =
         g_nui_skeleton_tracking_enable_hook.load(std::memory_order_relaxed);
     if (nui_hook_fault && tracking_enable && guest_pc == tracking_enable) {
-      const uint32_t event_handle = static_cast<uint32_t>(context->r[3]);
-      const uint32_t flags = static_cast<uint32_t>(context->r[4]);
-      const uint32_t result =
-          kernel::xam::ConfigureNuiSkeletonTracking(event_handle, flags);
-      static std::atomic<uint32_t> enable_calls{0};
-      const uint32_t n =
-          enable_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 8 || (n & (n - 1)) == 0) {
-        XELOGW(
-            "NUI skeleton tracking enable #{} @ {:08X}: hEvent={:08X} "
-            "flags={:08X}",
-            n, tracking_enable, event_handle, flags);
-      }
-      context->r[3] = result;
+      context->r[3] = HandleNuiSkeletonTrackingEnable(context);
       if (return_to_guest_lr()) {
         return true;
       }
@@ -2382,9 +2724,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     const uint32_t set_tracked =
         g_nui_skeleton_set_tracked_hook.load(std::memory_order_relaxed);
     if (nui_hook_fault && set_tracked && guest_pc == set_tracked) {
-      const uint32_t tracking_ids_ptr = static_cast<uint32_t>(context->r[3]);
-      context->r[3] =
-          kernel::xam::ConfigureNuiTrackedSkeletons(tracking_ids_ptr);
+      context->r[3] = HandleNuiSkeletonSetTrackedSkeletons(context);
       if (return_to_guest_lr()) {
         return true;
       }
@@ -2396,10 +2736,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     const uint32_t frame_end =
         g_nui_set_frame_end_event_hook.load(std::memory_order_relaxed);
     if (nui_hook_fault && frame_end && guest_pc == frame_end) {
-      const uint32_t event_handle = static_cast<uint32_t>(context->r[3]);
-      const uint32_t flags = static_cast<uint32_t>(context->r[4]);
-      context->r[3] =
-          kernel::xam::ConfigureNuiFrameEndEvent(event_handle, flags);
+      context->r[3] = HandleNuiSetFrameEndEvent(context);
       if (return_to_guest_lr()) {
         return true;
       }
@@ -2472,50 +2809,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     const uint32_t image_open =
         g_nui_image_stream_open_hook.load(std::memory_order_relaxed);
     if (nui_hook_fault && image_open && guest_pc == image_open) {
-      const uint32_t image_type = static_cast<uint32_t>(context->r[3]);
-      const uint32_t resolution = static_cast<uint32_t>(context->r[4]);
-      const uint32_t frame_flags = static_cast<uint32_t>(context->r[5]);
-      const uint32_t frame_limit = static_cast<uint32_t>(context->r[6]);
-      const uint32_t event_handle = static_cast<uint32_t>(context->r[7]);
-      const uint32_t stream_out = static_cast<uint32_t>(context->r[8]);
-      const bool valid_arguments =
-          NuiIsSupportedImageStream(image_type, resolution) && frame_limit &&
-          frame_limit <= kNuiImageStreamFrameLimitMaximum &&
-          !(frame_flags & ~kNuiImageStreamFlagSuppressNoFrameData) &&
-          NuiScanRangeWritable(memory, stream_out, sizeof(uint32_t));
-
-      static std::atomic<uint32_t> open_calls{0};
-      const uint32_t n =
-          open_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 16 || (n & (n - 1)) == 0 || valid_arguments) {
-        XELOGW(
-            "NUI image open #{} @ {:08X}: type={} res={} flags={:08X} "
-            "limit={} event={:08X} out={:08X} emulated={}",
-            n, image_open, image_type, resolution, frame_flags, frame_limit,
-            event_handle, stream_out, valid_arguments ? 1 : 0);
-      }
-
-      if (valid_arguments) {
-        if (auto* p = memory->TranslateVirtual<uint8_t*>(stream_out)) {
-          const uint32_t stream_handle =
-              NuiRegisterEmulatedImageStream(image_type, resolution,
-                                             frame_flags, frame_limit,
-                                             event_handle);
-          xe::store_and_swap<uint32_t>(p, stream_handle);
-          if (NuiIsColorImageType(image_type)) {
-            kernel::xam::SetNuiColorFrameEvent(event_handle);
-          } else {
-            kernel::xam::SetNuiImageFrameEvent(event_handle);
-          }
-          context->r[3] = 0;
-          if (return_to_guest_lr()) {
-            return true;
-          }
-          return resume_after_hook_entry();
-        }
-      }
-
-      context->r[3] = 0x80070057u;
+      context->r[3] = HandleNuiImageStreamOpen(context, memory);
       if (return_to_guest_lr()) {
         return true;
       }
@@ -2527,49 +2821,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     const uint32_t image_get =
         g_nui_image_stream_get_next_frame_hook.load(std::memory_order_relaxed);
     if (nui_hook_fault && image_get && guest_pc == image_get) {
-      const uint32_t stream = static_cast<uint32_t>(context->r[3]);
-      const uint32_t wait_ms = static_cast<uint32_t>(context->r[4]);
-      const uint32_t frame_out = static_cast<uint32_t>(context->r[5]);
-      uint32_t image_type = 0;
-      uint32_t resolution = 0;
-      uint32_t event_handle = 0;
-      const bool is_emulated_stream = NuiLookupEmulatedImageStream(
-          stream, &image_type, &resolution, &event_handle);
-
-      if (is_emulated_stream &&
-          NuiScanRangeWritable(memory, frame_out, sizeof(uint32_t)) &&
-          wait_ms <= kNuiMaximumWaitMilliseconds) {
-        kernel::xam::ResetNuiFrameEvent(event_handle);
-        const uint32_t node =
-            NuiWaitForEmulatedImageFrame(stream, image_type, wait_ms)
-                ? kernel::xam::GetNuiImageFrameNodeGuestAddress(image_type,
-                                                                resolution)
-                : 0;
-        if (auto* p = memory->TranslateVirtual<uint8_t*>(frame_out)) {
-          xe::store_and_swap<uint32_t>(p, node);
-          context->r[3] = node ? 0u : kNuiFrameNoData;
-
-          static std::atomic<uint32_t> get_calls{0};
-          const uint32_t n =
-              get_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-          if (n <= 16 || (n & (n - 1)) == 0) {
-            XELOGW(
-                "NUI image getter #{} @ {:08X}: stream={:08X} wait={} "
-                "type={} res={} event={:08X} ppFrame={:08X} node={:08X} "
-                "result={:08X} lr={:08X}",
-                n, image_get, stream, wait_ms, image_type, resolution,
-                event_handle, frame_out, node,
-                static_cast<uint32_t>(context->r[3]),
-                static_cast<uint32_t>(context->lr));
-          }
-          if (return_to_guest_lr()) {
-            return true;
-          }
-          return resume_after_hook_entry();
-        }
-      }
-
-      context->r[3] = 0x80070057u;
+      context->r[3] = HandleNuiImageStreamGetNextFrame(context, memory);
       if (return_to_guest_lr()) {
         return true;
       }
@@ -2581,34 +2833,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     const uint32_t image_release =
         g_nui_image_stream_release_frame_hook.load(std::memory_order_relaxed);
     if (nui_hook_fault && image_release && guest_pc == image_release) {
-      const uint32_t stream = static_cast<uint32_t>(context->r[3]);
-      const uint32_t frame = static_cast<uint32_t>(context->r[4]);
-      uint32_t image_type = 0;
-      uint32_t resolution = 0;
-      const bool is_emulated_stream =
-          NuiLookupEmulatedImageStream(stream, &image_type, &resolution,
-                                       nullptr);
-      if (is_emulated_stream &&
-          kernel::xam::IsNuiImageFrameNodeGuestAddressForType(frame,
-                                                              image_type)) {
-        static std::atomic<uint32_t> release_calls{0};
-        const uint32_t n =
-            release_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 16 || (n & (n - 1)) == 0) {
-          XELOGW(
-              "NUI image release #{} @ {:08X}: stream={:08X} frame={:08X} "
-              "type={} res={} skipped lr={:08X}",
-              n, image_release, stream, frame, image_type, resolution,
-              static_cast<uint32_t>(context->lr));
-        }
-        context->r[3] = 0;
-        if (return_to_guest_lr()) {
-          return true;
-        }
-        return resume_after_hook_entry();
-      }
-
-      context->r[3] = 0x80070057u;
+      context->r[3] = HandleNuiImageStreamReleaseFrame(context);
       if (return_to_guest_lr()) {
         return true;
       }
@@ -3039,8 +3264,6 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
         cache_root_, title_id_.value(), false,
         [this]() { on_shader_storage_initialization(false); });
   }
-
-  InstallNuiSkeletonInjector(memory());
 
   auto main_thread = kernel_state_->LaunchModule(module);
   if (!main_thread) {
