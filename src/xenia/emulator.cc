@@ -154,6 +154,25 @@ constexpr uint32_t kNuiImageStreamFrameLimitMaximum = 48;
 constexpr uint32_t kNuiMaximumWaitMilliseconds = 8000;
 constexpr uint32_t kNuiSkeletonFrameSize = 2736;
 
+struct NuiCodeRange {
+  uint32_t begin = 0;
+  uint32_t end = 0;
+
+  bool valid() const { return begin < end; }
+
+  bool Contains(uint32_t address, uint32_t size = sizeof(uint32_t)) const {
+    return valid() && size && address >= begin && address < end &&
+           size <= end - address;
+  }
+};
+
+NuiCodeRange MakeNuiCodeRange(uint32_t low_address, uint32_t high_address) {
+  if (low_address >= high_address) {
+    return {};
+  }
+  return {low_address, high_address};
+}
+
 std::atomic<uint32_t> g_nui_next_stream_slot{0};
 std::array<std::atomic<uint32_t>, kNuiEmulatedStreamCapacity>
     g_nui_stream_handles{};
@@ -259,13 +278,13 @@ bool NuiReadInstr(Memory* memory, uint32_t address, uint32_t* out) {
 // The "E_INVALIDARG immediately followed by `addi r1,r1,FRAME; b`, with a
 // matching `stwu r1,-FRAME(r1)` and `mflr r12` above it" pattern is specific
 // enough to avoid the many other E_INVALIDARG constants in a title image.
-uint32_t FindNuiSkeletonGetNextFrame(Memory* memory) {
+uint32_t FindNuiSkeletonGetNextFrame(Memory* memory,
+                                     const NuiCodeRange& scan_range) {
   static const uint8_t kAnchor[8] = {0x3C, 0x60, 0x80, 0x07,
                                      0x60, 0x63, 0x00, 0x57};
   constexpr uint32_t kMflrR12 = 0x7D8802A6u;
-  constexpr uint32_t kScanBase = 0x82000000u;
-  constexpr uint32_t kScanEnd = 0x83000000u;
-  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+  for (uint32_t page = scan_range.begin; page < scan_range.end;
+       page += 0x1000u) {
     if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
       continue;
     }
@@ -398,15 +417,15 @@ uint32_t FindNuiSkeletonGetNextFrame(Memory* memory) {
 //   ori  r3,r3,0x0057
 //   addi r1,r1,FRAME
 //   b    <epilogue>
-uint32_t FindNuiSkeletonTrackingEnable(Memory* memory) {
+uint32_t FindNuiSkeletonTrackingEnable(Memory* memory,
+                                       const NuiCodeRange& scan_range) {
   static const uint8_t kAnchor[8] = {0x3C, 0x60, 0x83, 0x01,
                                      0x60, 0x63, 0x00, 0x05};
   static const uint8_t kInvalidArg[8] = {0x3C, 0x60, 0x80, 0x07,
                                          0x60, 0x63, 0x00, 0x57};
   constexpr uint32_t kMflrR12 = 0x7D8802A6u;
-  constexpr uint32_t kScanBase = 0x82000000u;
-  constexpr uint32_t kScanEnd = 0x83000000u;
-  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+  for (uint32_t page = scan_range.begin; page < scan_range.end;
+       page += 0x1000u) {
     if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
       continue;
     }
@@ -533,15 +552,15 @@ bool NuiFunctionContainsSequence(Memory* memory, uint32_t entry,
   return false;
 }
 
-uint32_t FindNuiSkeletonSetTrackedSkeletons(Memory* memory) {
+uint32_t FindNuiSkeletonSetTrackedSkeletons(Memory* memory,
+                                            const NuiCodeRange& scan_range) {
   static constexpr uint32_t kInvalidArg[] = {0x3C608007u, 0x60630057u};
   static constexpr uint32_t kStreamNotEnabled[] = {0x3C608301u, 0x60630002u};
   static constexpr uint32_t kFeatureNotInitialized[] = {0x3C608301u,
                                                          0x60630005u};
   constexpr uint32_t kMflrR12 = 0x7D8802A6u;
-  constexpr uint32_t kScanBase = 0x82000000u;
-  constexpr uint32_t kScanEnd = 0x83000000u;
-  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+  for (uint32_t page = scan_range.begin; page < scan_range.end;
+       page += 0x1000u) {
     if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
       continue;
     }
@@ -568,14 +587,14 @@ uint32_t FindNuiSkeletonSetTrackedSkeletons(Memory* memory) {
   return 0;
 }
 
-uint32_t FindNuiSetFrameEndEvent(Memory* memory) {
+uint32_t FindNuiSetFrameEndEvent(Memory* memory,
+                                 const NuiCodeRange& scan_range) {
   static constexpr uint32_t kInvalidArg[] = {0x3C608007u, 0x60630057u};
   static constexpr uint32_t kFlagsMask = 0x57CB07FEu;
   constexpr uint32_t kMflrR12 = 0x7D8802A6u;
   constexpr uint32_t kSync = 0x7C0004ACu;
-  constexpr uint32_t kScanBase = 0x82000000u;
-  constexpr uint32_t kScanEnd = 0x83000000u;
-  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+  for (uint32_t page = scan_range.begin; page < scan_range.end;
+       page += 0x1000u) {
     if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
       continue;
     }
@@ -613,6 +632,7 @@ uint32_t FindNuiSetFrameEndEvent(Memory* memory) {
 }
 
 bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
+                              const NuiCodeRange& scan_range,
                               uint32_t* open_out, uint32_t* get_out,
                               uint32_t* release_out) {
   if (!memory || !skeleton_getter || !open_out || !get_out || !release_out) {
@@ -638,7 +658,9 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
     const uint32_t open = skeleton_getter + layout.open_offset;
     const uint32_t get = skeleton_getter + layout.get_offset;
     const uint32_t release = skeleton_getter + layout.release_offset;
-    if (!NuiLooksLikeFunctionEntry(memory, open) ||
+    if (!scan_range.Contains(open) || !scan_range.Contains(get) ||
+        !scan_range.Contains(release) ||
+        !NuiLooksLikeFunctionEntry(memory, open) ||
         !NuiLooksLikeFunctionEntry(memory, get) ||
         !NuiLooksLikeFunctionEntry(memory, release)) {
       continue;
@@ -696,7 +718,8 @@ uint32_t NuiDirectBranchTarget(uint32_t address, uint32_t instruction) {
 bool PatchNuiCallSite(Memory* memory, uint32_t call_site, uint32_t target,
                       const char* what);
 
-void FindAndPatchNuiD3DTextureRoutes(Memory* memory, uint32_t consumer) {
+void FindAndPatchNuiD3DTextureRoutes(Memory* memory, uint32_t consumer,
+                                     const NuiCodeRange& scan_range) {
   // Match Xbox 360 SDK texture calls prepared from
   // NUI_IMAGE_FRAME::pFrameTexture at offset 0x14. A prepared r5 identifies
   // LockRect; level=0 without r5 identifies UnlockRect.
@@ -709,6 +732,9 @@ void FindAndPatchNuiD3DTextureRoutes(Memory* memory, uint32_t consumer) {
   size_t unlock_count = 0;
   for (uint32_t i = 1; i < 256; ++i) {
     const uint32_t call_address = consumer + i * sizeof(uint32_t);
+    if (!scan_range.Contains(call_address)) {
+      break;
+    }
     const auto* call_p = memory->TranslateVirtual<const uint8_t*>(call_address);
     if (!call_p) {
       break;
@@ -769,16 +795,15 @@ void FindAndPatchNuiD3DTextureRoutes(Memory* memory, uint32_t consumer) {
          unlock_count);
 }
 
-void FindAndPatchStaticNuiD3DTextureRoutes(Memory* memory,
-                                           uint32_t image_getter) {
-  if (!memory || !image_getter) {
+void FindAndPatchStaticNuiD3DTextureRoutes(Memory* memory, uint32_t image_getter,
+                                           const NuiCodeRange& scan_range) {
+  if (!memory || !image_getter || !scan_range.valid()) {
     return;
   }
-  constexpr uint32_t kScanBase = 0x82000000u;
-  constexpr uint32_t kScanEnd = 0x83000000u;
   std::array<uint32_t, kNuiTextureRouteCapacity> consumers{};
   size_t consumer_count = 0;
-  for (uint32_t page = kScanBase; page < kScanEnd; page += 0x1000u) {
+  for (uint32_t page = scan_range.begin; page < scan_range.end;
+       page += 0x1000u) {
     if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
       continue;
     }
@@ -791,20 +816,23 @@ void FindAndPatchStaticNuiD3DTextureRoutes(Memory* memory,
       }
       for (uint32_t next = 1; next <= 32; ++next) {
         const uint32_t next_address = call_address + next * sizeof(uint32_t);
+        if (!scan_range.Contains(next_address)) {
+          break;
+        }
         uint32_t next_instruction = 0;
         if (!NuiReadInstr(memory, next_address, &next_instruction)) {
           break;
         }
         const uint32_t consumer =
             NuiDirectBranchTarget(next_address, next_instruction);
-        if (!consumer) {
+        if (!consumer || !scan_range.Contains(consumer)) {
           continue;
         }
         if (std::find(consumers.begin(), consumers.begin() + consumer_count,
                       consumer) == consumers.begin() + consumer_count &&
             consumer_count < consumers.size()) {
           consumers[consumer_count++] = consumer;
-          FindAndPatchNuiD3DTextureRoutes(memory, consumer);
+          FindAndPatchNuiD3DTextureRoutes(memory, consumer, scan_range);
         }
         break;
       }
@@ -856,10 +884,7 @@ bool PatchNuiCallSite(Memory* memory, uint32_t call_site, uint32_t target,
   return true;
 }
 
-void InstallNuiSkeletonInjector(Memory* memory) {
-  if (!memory) {
-    return;
-  }
+void ResetNuiStaticInjectorState() {
   g_nui_skeleton_get_next_frame_hook.store(0, std::memory_order_relaxed);
   g_nui_skeleton_tracking_enable_hook.store(0, std::memory_order_relaxed);
   g_nui_skeleton_set_tracked_hook.store(0, std::memory_order_relaxed);
@@ -887,8 +912,19 @@ void InstallNuiSkeletonInjector(Memory* memory) {
   for (auto& target : g_nui_d3d_texture_unlock_targets) {
     target.store(0, std::memory_order_relaxed);
   }
+}
 
-  const uint32_t getter = FindNuiSkeletonGetNextFrame(memory);
+void InstallNuiSkeletonInjector(Memory* memory) {
+  if (!memory) {
+    return;
+  }
+  ResetNuiStaticInjectorState();
+
+  const NuiCodeRange scan_range = MakeNuiCodeRange(0x82000000u, 0x83000000u);
+  XELOGI("NUI static SDK scan: code={:08X}-{:08X}", scan_range.begin,
+         scan_range.end);
+
+  const uint32_t getter = FindNuiSkeletonGetNextFrame(memory, scan_range);
   if (!getter) {
     XELOGW("NUI skeleton injector: NuiSkeletonGetNextFrame signature not found");
     return;
@@ -901,8 +937,8 @@ void InstallNuiSkeletonInjector(Memory* memory) {
   uint32_t image_open = 0;
   uint32_t image_get = 0;
   uint32_t image_release = 0;
-  if (FindNuiImageStreamLayout(memory, getter, &image_open, &image_get,
-                               &image_release)) {
+  if (FindNuiImageStreamLayout(memory, getter, scan_range, &image_open,
+                               &image_get, &image_release)) {
     if (PatchNuiHookEntry(memory, image_open,
                           "image stream open (NuiImageStreamOpen)")) {
       g_nui_image_stream_open_hook.store(image_open,
@@ -912,7 +948,7 @@ void InstallNuiSkeletonInjector(Memory* memory) {
                           "image stream getter (NuiImageStreamGetNextFrame)")) {
       g_nui_image_stream_get_next_frame_hook.store(
           image_get, std::memory_order_relaxed);
-      FindAndPatchStaticNuiD3DTextureRoutes(memory, image_get);
+      FindAndPatchStaticNuiD3DTextureRoutes(memory, image_get, scan_range);
     }
     if (PatchNuiHookEntry(memory, image_release,
                           "image stream release (NuiImageStreamReleaseFrame)")) {
@@ -923,7 +959,8 @@ void InstallNuiSkeletonInjector(Memory* memory) {
     XELOGW("NUI image stream injector: SDK layout not found");
   }
 
-  const uint32_t tracking_enable = FindNuiSkeletonTrackingEnable(memory);
+  const uint32_t tracking_enable =
+      FindNuiSkeletonTrackingEnable(memory, scan_range);
   if (!tracking_enable) {
     XELOGW(
         "NUI skeleton injector: NuiSkeletonTrackingEnable signature not found "
@@ -934,7 +971,8 @@ void InstallNuiSkeletonInjector(Memory* memory) {
                                               std::memory_order_relaxed);
   }
 
-  const uint32_t set_tracked = FindNuiSkeletonSetTrackedSkeletons(memory);
+  const uint32_t set_tracked =
+      FindNuiSkeletonSetTrackedSkeletons(memory, scan_range);
   if (!set_tracked) {
     XELOGW("NUI NuiSkeletonSetTrackedSkeletons signature not found");
   } else if (PatchNuiHookEntry(memory, set_tracked,
@@ -943,7 +981,8 @@ void InstallNuiSkeletonInjector(Memory* memory) {
                                           std::memory_order_relaxed);
   }
 
-  const uint32_t frame_end_event = FindNuiSetFrameEndEvent(memory);
+  const uint32_t frame_end_event =
+      FindNuiSetFrameEndEvent(memory, scan_range);
   if (!frame_end_event) {
     XELOGW("NUI NuiSetFrameEndEvent signature not found");
   } else if (PatchNuiHookEntry(memory, frame_end_event,
@@ -2776,6 +2815,7 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   title_name_ = "";
   title_version_ = "";
   display_window_->SetIcon(nullptr, 0);
+  ResetNuiStaticInjectorState();
 
   // Allow xam to request module loads.
   auto xam = kernel_state()->GetKernelModule<kernel::xam::XamModule>("xam.xex");

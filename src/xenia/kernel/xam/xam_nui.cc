@@ -52,6 +52,20 @@ constexpr uint32_t kNuiSkeletonCount = 6;
 constexpr uint32_t kNuiSkeletonPositionCount = 20;
 constexpr uint32_t kNuiSkeletonPositionOnly = 1;
 constexpr uint32_t kNuiSkeletonTracked = 2;
+constexpr uint32_t kNuiImagePlayerIndexMask = 0x7;
+constexpr float kNuiDepthFocalLength320x240 = 285.63f;
+constexpr uint32_t kNuiImageDigitalZoom1x = 0;
+constexpr uint32_t kNuiImageDigitalZoom2x = 1;
+constexpr uint32_t kNuiSkeletonTrackingFlagSuppressNoFrameData = 0x00000001;
+constexpr uint32_t kNuiSkeletonTrackingFlagTitleSetsTrackedSkeletons =
+    0x00000002;
+constexpr uint32_t kNuiSkeletonTrackingFlagEnableSeatedSupport = 0x00000004;
+constexpr uint32_t kNuiSkeletonTrackingValidFlags =
+    kNuiSkeletonTrackingFlagSuppressNoFrameData |
+    kNuiSkeletonTrackingFlagTitleSetsTrackedSkeletons |
+    kNuiSkeletonTrackingFlagEnableSeatedSupport;
+constexpr uint32_t kNuiInvalidEnrollmentIndex = 0xFFFFFFFFu;
+constexpr uint32_t kNuiInvalidUserIndex = 0x000000FFu;
 constexpr uint32_t kNuiHardwareStatusConnected = 0x00000001;
 constexpr uint32_t kNuiHardwareStatusReady = 0x00000002;
 constexpr uint32_t kNuiHardwareStatusActive = 0x00000008;
@@ -90,6 +104,16 @@ struct X_NUI_SKELETON_FRAME {
 #pragma pack(pop)
 static_assert(sizeof(X_NUI_SKELETON_FRAME) == 2736,
               "NUI skeleton frame size must match XDK");
+
+struct X_NUI_FITNESS_BODY_PROFILE_RECORD {
+  xe::be<float> height;
+  xe::be<float> weight;
+  xe::be<uint16_t> year_of_birth;
+  xe::be<uint16_t> reserved;
+  xe::be<uint32_t> gender;
+};
+static_assert(sizeof(X_NUI_FITNESS_BODY_PROFILE_RECORD) == 16,
+              "NUI fitness body profile record size must match XDK");
 
 constexpr uint32_t kXamNuiFrameNoData = 0x83010001u;
 constexpr uint32_t kNuiD3DDepthWidth = 320;
@@ -293,6 +317,13 @@ struct NuiFrameTexture : public IUnknown {
   virtual HRESULT STDMETHODCALLTYPE UnlockRect(UINT level) = 0;
 };
 
+struct NuiDepthImagePixel {
+  uint16_t player_index;
+  uint16_t depth;
+};
+static_assert(sizeof(NuiDepthImagePixel) == 4,
+              "NUI_DEPTH_IMAGE_PIXEL size must match Kinect SDK");
+
 struct NuiImageFrame {
   LARGE_INTEGER timestamp;
   DWORD frame_number;
@@ -355,6 +386,11 @@ struct INuiSensor {
   virtual wchar_t* STDMETHODCALLTYPE NuiUniqueId() = 0;
   virtual wchar_t* STDMETHODCALLTYPE NuiAudioArrayId() = 0;
   virtual HRESULT STDMETHODCALLTYPE NuiStatus() = 0;
+  virtual DWORD STDMETHODCALLTYPE NuiInitializationFlags() = 0;
+  virtual HRESULT STDMETHODCALLTYPE NuiGetCoordinateMapper(void** mapping) = 0;
+  virtual HRESULT STDMETHODCALLTYPE NuiImageFrameGetDepthImagePixelFrameTexture(
+      HANDLE stream, void* image_frame, BOOL* near_mode,
+      NuiFrameTexture** frame_texture) = 0;
 };
 
 class KinectV1SkeletonRuntime {
@@ -447,12 +483,16 @@ class KinectV1SkeletonRuntime {
     tracked_skeleton_count_.store(0, std::memory_order_relaxed);
     best_tracking_id_.store(0, std::memory_order_relaxed);
     selected_host_player_index_.store(0, std::memory_order_relaxed);
+    ResetDepthPlayerIndexRemap();
+    skeleton_tracking_enabled_ = false;
+    skeleton_tracking_flags_ = kNuiSkeletonTrackingAutomatic;
     latest_depth_valid_.store(false, std::memory_order_relaxed);
     pending_depth_timestamp_.store(0, std::memory_order_relaxed);
     pending_depth_frame_number_.store(0, std::memory_order_relaxed);
     latest_depth_timestamp_.store(0, std::memory_order_relaxed);
     latest_depth_frame_number_.store(0, std::memory_order_relaxed);
     depth_guest_valid_.store(false, std::memory_order_relaxed);
+    latest_depth_color_space_valid_.store(false, std::memory_order_relaxed);
     latest_color_valid_.store(false, std::memory_order_relaxed);
     pending_color_timestamp_.store(0, std::memory_order_relaxed);
     pending_color_frame_number_.store(0, std::memory_order_relaxed);
@@ -664,6 +704,19 @@ class KinectV1SkeletonRuntime {
                : 0;
   }
 
+  uint32_t DepthColorSpace384GuestAddress() const {
+    return HasDepthFrame()
+               ? depth_color384_guest_addr_.load(std::memory_order_relaxed)
+               : 0;
+  }
+
+  uint32_t DepthColorSpaceOnly384GuestAddress() const {
+    return HasDepthFrame()
+               ? depth_color_only384_guest_addr_.load(
+                     std::memory_order_relaxed)
+               : 0;
+  }
+
   uint32_t MiniDepthGuestAddress() const {
     return HasDepthFrame()
                ? mini_depth_guest_addr_.load(std::memory_order_relaxed)
@@ -703,6 +756,17 @@ class KinectV1SkeletonRuntime {
     return HasColorFrame()
                ? color_yuv_guest_addr_.load(std::memory_order_relaxed)
                : 0;
+  }
+
+  bool CopyColorViewArea(uint32_t* digital_zoom, int32_t* center_x,
+                         int32_t* center_y) {
+    if (!digital_zoom || !center_x || !center_y) {
+      return false;
+    }
+    *digital_zoom = kNuiImageDigitalZoom1x;
+    *center_x = 0;
+    *center_y = 0;
+    return BuildColorViewAreaFromSkeleton(digital_zoom, center_x, center_y);
   }
 
  private:
@@ -768,6 +832,10 @@ class KinectV1SkeletonRuntime {
       HRESULT(WINAPI*)(HANDLE, DWORD, const NuiImageFrame**);
   using NuiImageStreamReleaseFrameFn =
       HRESULT(WINAPI*)(HANDLE, const NuiImageFrame*);
+  using NuiImageGetColorPixelCoordinatesFromDepthPixelFn =
+      HRESULT(WINAPI*)(int, const void*, LONG, LONG, USHORT, LONG*, LONG*);
+  using NuiImageGetColorPixelCoordinateFrameFromDepthPixelFrameAtResolutionFn =
+      HRESULT(WINAPI*)(int, int, DWORD, USHORT*, DWORD, LONG*);
   using NuiSkeletonTrackingEnableFn = HRESULT(WINAPI*)(HANDLE, DWORD);
   using NuiSkeletonGetNextFrameFn = HRESULT(WINAPI*)(DWORD, NuiSkeletonFrame*);
   using NuiSkeletonSetTrackedSkeletonsFn = HRESULT(WINAPI*)(DWORD*);
@@ -798,6 +866,13 @@ class KinectV1SkeletonRuntime {
         LoadProc<NuiImageStreamGetNextFrameFn>("NuiImageStreamGetNextFrame");
     nui_image_stream_release_frame_ =
         LoadProc<NuiImageStreamReleaseFrameFn>("NuiImageStreamReleaseFrame");
+    nui_image_get_color_pixel_coordinates_from_depth_pixel_ =
+        LoadProc<NuiImageGetColorPixelCoordinatesFromDepthPixelFn>(
+            "NuiImageGetColorPixelCoordinatesFromDepthPixel");
+    nui_image_get_color_pixel_coordinate_frame_from_depth_pixel_frame_at_resolution_ =
+        LoadProc<
+            NuiImageGetColorPixelCoordinateFrameFromDepthPixelFrameAtResolutionFn>(
+            "NuiImageGetColorPixelCoordinateFrameFromDepthPixelFrameAtResolution");
     nui_skeleton_tracking_enable_ =
         LoadProc<NuiSkeletonTrackingEnableFn>("NuiSkeletonTrackingEnable");
     nui_skeleton_get_next_frame_ =
@@ -857,6 +932,34 @@ class KinectV1SkeletonRuntime {
         !HasSkeletonFrameReader()) {
       return E_FAIL;
     }
+    const DWORD sdk_tracking_flags =
+        tracking_flags & kNuiSkeletonTrackingValidFlags;
+    if (sdk_tracking_flags != tracking_flags) {
+      static std::atomic<uint32_t> sanitized_log_count{0};
+      const uint32_t n =
+          sanitized_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 8 || (n & (n - 1)) == 0) {
+        XELOGW(
+            "Kinect v1 skeleton tracking sanitized title flags {:08X} -> "
+            "{:08X}",
+            tracking_flags, sdk_tracking_flags);
+      }
+      tracking_flags = sdk_tracking_flags;
+    }
+    if (skeleton_tracking_enabled_) {
+      if (skeleton_tracking_flags_ != tracking_flags) {
+        static std::atomic<uint32_t> reconfigure_log_count{0};
+        const uint32_t n =
+            reconfigure_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+          XELOGI(
+              "Kinect v1 skeleton tracking update {:08X} ignored; keeping "
+              "active flags {:08X}",
+              tracking_flags, skeleton_tracking_flags_);
+        }
+      }
+      return S_OK;
+    }
     if (!skeleton_event_) {
       skeleton_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
@@ -866,9 +969,24 @@ class KinectV1SkeletonRuntime {
                 : nui_skeleton_tracking_enable_(skeleton_event_,
                                                 tracking_flags);
     if (FAILED(hr)) {
+      if (skeleton_tracking_enabled_) {
+        static std::atomic<uint32_t> rejected_log_count{0};
+        const uint32_t n =
+            rejected_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+          XELOGW(
+              "Kinect v1 skeleton tracking flags {:08X} rejected ({:08X}); "
+              "keeping active flags {:08X}",
+              tracking_flags, static_cast<uint32_t>(hr),
+              skeleton_tracking_flags_);
+        }
+        return S_OK;
+      }
       XELOGW("Kinect v1 skeleton tracking enable failed: {:08X}",
              static_cast<uint32_t>(hr));
     } else {
+      skeleton_tracking_enabled_ = true;
+      skeleton_tracking_flags_ = tracking_flags;
       XELOGI("Kinect v1 skeleton tracking enabled with flags {:08X}",
              tracking_flags);
     }
@@ -964,6 +1082,290 @@ class KinectV1SkeletonRuntime {
                    : nui_skeleton_get_next_frame_(wait_ms, frame);
   }
 
+  void ResetDepthPlayerIndexRemap() {
+    for (auto& mapped : depth_player_index_remap_) {
+      mapped.store(0, std::memory_order_relaxed);
+    }
+    depth_single_guest_player_index_.store(0, std::memory_order_relaxed);
+  }
+
+  void PublishDepthPlayerIndexRemap(const NuiSkeletonFrame& frame) {
+    std::array<uint32_t, kNuiImagePlayerIndexMask + 1> remap{};
+    uint32_t tracked_count = 0;
+    uint32_t single_guest_player_index = 0;
+    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+      const auto& skeleton = frame.skeleton_data[i];
+      if (skeleton.tracking_state != kNuiSkeletonTracked) {
+        continue;
+      }
+      const uint32_t guest_player_index = i + 1;
+      uint32_t host_player_index =
+          skeleton.user_index & kNuiImagePlayerIndexMask;
+      if (!host_player_index || host_player_index > kNuiSkeletonCount) {
+        host_player_index = guest_player_index;
+      }
+      remap[host_player_index] = guest_player_index;
+      if (!single_guest_player_index) {
+        single_guest_player_index = guest_player_index;
+      }
+      ++tracked_count;
+    }
+    for (uint32_t i = 0; i < remap.size(); ++i) {
+      depth_player_index_remap_[i].store(remap[i], std::memory_order_relaxed);
+    }
+    depth_single_guest_player_index_.store(
+        tracked_count == 1 ? single_guest_player_index : 0,
+        std::memory_order_relaxed);
+  }
+
+  uint32_t RemapDepthPlayerIndex(uint32_t raw_player_index) const {
+    if (!raw_player_index || raw_player_index > kNuiImagePlayerIndexMask) {
+      return raw_player_index;
+    }
+    const uint32_t mapped =
+        depth_player_index_remap_[raw_player_index].load(
+            std::memory_order_relaxed);
+    if (mapped) {
+      return mapped;
+    }
+    const uint32_t single_guest_player_index =
+        depth_single_guest_player_index_.load(std::memory_order_relaxed);
+    return single_guest_player_index ? single_guest_player_index
+                                     : raw_player_index;
+  }
+
+  bool GetDepthToColorCoordinates(const std::vector<uint16_t>& depth,
+                                  std::vector<LONG>& coordinates) {
+    const DWORD depth_count = kNuiDepthWidth * kNuiDepthHeight;
+    if (depth.size() != depth_count) {
+      return false;
+    }
+    if (coordinates.size() != depth_count * 2) {
+      coordinates.assign(depth_count * 2, 0);
+    }
+    USHORT* depth_values =
+        const_cast<USHORT*>(reinterpret_cast<const USHORT*>(depth.data()));
+    const HRESULT hr =
+        sensor_
+            ? sensor_
+                  ->NuiImageGetColorPixelCoordinateFrameFromDepthPixelFrameAtResolution(
+                      kNuiImageResolution320x240, kNuiImageResolution320x240,
+                      depth_count, depth_values, depth_count * 2,
+                      coordinates.data())
+            : nui_image_get_color_pixel_coordinate_frame_from_depth_pixel_frame_at_resolution_
+                  ? nui_image_get_color_pixel_coordinate_frame_from_depth_pixel_frame_at_resolution_(
+                        kNuiImageResolution320x240,
+                        kNuiImageResolution320x240, depth_count, depth_values,
+                        depth_count * 2, coordinates.data())
+                  : E_NOTIMPL;
+    if (FAILED(hr)) {
+      static std::atomic_bool logged{false};
+      if (!logged.exchange(true, std::memory_order_relaxed)) {
+        XELOGW("Kinect v1 depth/color coordinate mapping unavailable: {:08X}",
+               static_cast<uint32_t>(hr));
+      }
+      return false;
+    }
+    return true;
+  }
+
+  static bool ShouldReplaceMappedDepth(uint16_t current, uint16_t candidate) {
+    const uint32_t candidate_depth = candidate >> 3;
+    if (!candidate_depth) {
+      return false;
+    }
+    const uint32_t current_depth = current >> 3;
+    if (!current_depth) {
+      return true;
+    }
+    const bool candidate_player = (candidate & kNuiImagePlayerIndexMask) != 0;
+    const bool current_player = (current & kNuiImagePlayerIndexMask) != 0;
+    if (candidate_player != current_player) {
+      return candidate_player;
+    }
+    return candidate_depth < current_depth;
+  }
+
+  static bool StoreMappedDepthPixel(std::vector<uint16_t>& color_space_depth,
+                                    int32_t x, int32_t y,
+                                    uint16_t packed_depth) {
+    if (x < 0 || x >= static_cast<int32_t>(kNuiDepthWidth) || y < 0 ||
+        y >= static_cast<int32_t>(kNuiDepthHeight)) {
+      return false;
+    }
+    auto& dst = color_space_depth[y * kNuiDepthWidth + x];
+    if (!ShouldReplaceMappedDepth(dst, packed_depth)) {
+      return false;
+    }
+    dst = packed_depth;
+    return true;
+  }
+
+  uint32_t RebuildDepthColorSpaceFrame(const std::vector<uint16_t>& depth,
+                                       std::vector<uint16_t>& color_space_depth,
+                                       uint32_t* mapped_player_pixels) {
+    if (mapped_player_pixels) {
+      *mapped_player_pixels = 0;
+    }
+    const size_t depth_count = kNuiDepthWidth * kNuiDepthHeight;
+    if (depth.size() != depth_count) {
+      color_space_depth.clear();
+      return 0;
+    }
+    color_space_depth.assign(depth_count, 0);
+    if (!GetDepthToColorCoordinates(depth, depth_to_color_coordinates_)) {
+      color_space_depth = depth;
+      return 0;
+    }
+
+    uint32_t mapped_pixels = 0;
+    uint32_t player_pixels = 0;
+    for (uint32_t y = 0; y < kNuiDepthHeight; ++y) {
+      for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
+        const uint32_t source_index = y * kNuiDepthWidth + x;
+        const uint16_t packed = depth[source_index];
+        if (!(packed >> 3)) {
+          continue;
+        }
+        const int32_t color_x = depth_to_color_coordinates_[source_index * 2];
+        const int32_t color_y =
+            depth_to_color_coordinates_[source_index * 2 + 1];
+        const bool player = (packed & kNuiImagePlayerIndexMask) != 0;
+        if (StoreMappedDepthPixel(color_space_depth, color_x, color_y,
+                                  packed)) {
+          ++mapped_pixels;
+          if (player) {
+            ++player_pixels;
+          }
+        }
+      }
+    }
+    if (mapped_player_pixels) {
+      *mapped_player_pixels = player_pixels;
+    }
+    return mapped_pixels;
+  }
+
+  static bool ProjectSkeletonPointToDepth(const X_NUI_VECTOR4& point,
+                                          int32_t* depth_x, int32_t* depth_y,
+                                          uint16_t* packed_depth) {
+    const float x = point.x;
+    const float y = point.y;
+    const float z = point.z;
+    if (!depth_x || !depth_y || !packed_depth || z <= 1e-4f) {
+      return false;
+    }
+    // Matches the XDK NuiTransformSkeletonToDepthImage inline helper for the
+    // 320x240 depth stream.
+    const int32_t px = static_cast<int32_t>(
+        160.0f + x * kNuiDepthFocalLength320x240 / z);
+    const int32_t py = static_cast<int32_t>(
+        120.0f - y * kNuiDepthFocalLength320x240 / z);
+    const uint16_t depth_mm = static_cast<uint16_t>(z * 1000.0f);
+    *depth_x = px;
+    *depth_y = py;
+    *packed_depth = static_cast<uint16_t>(depth_mm << 3);
+    return true;
+  }
+
+  struct DepthPlayerStats {
+    uint32_t depth_pixels = 0;
+    uint32_t player_pixels = 0;
+    uint32_t player_mask = 0;
+  };
+
+  static DepthPlayerStats CountDepthPlayerStats(
+      const std::vector<uint16_t>& depth) {
+    DepthPlayerStats stats;
+    for (const uint16_t packed : depth) {
+      if (packed >> 3) {
+        ++stats.depth_pixels;
+      }
+      const uint32_t player = packed & kNuiImagePlayerIndexMask;
+      if (player) {
+        ++stats.player_pixels;
+        stats.player_mask |= 1u << player;
+      }
+    }
+    return stats;
+  }
+
+  bool GetColorCoordinatesForSkeletonPoint(const X_NUI_VECTOR4& point,
+                                           int32_t* color_x,
+                                           int32_t* color_y) {
+    if (!color_x || !color_y || point.z <= 1e-4f) {
+      return false;
+    }
+
+    int32_t depth_x = 0;
+    int32_t depth_y = 0;
+    uint16_t packed_depth = 0;
+    if (ProjectSkeletonPointToDepth(point, &depth_x, &depth_y,
+                                    &packed_depth) &&
+        EnsureKinectComInitializedForCurrentThread()) {
+      LONG mapped_x = 0;
+      LONG mapped_y = 0;
+      const HRESULT hr =
+          sensor_
+              ? sensor_->NuiImageGetColorPixelCoordinatesFromDepthPixel(
+                    kNuiImageResolution640x480, nullptr, depth_x, depth_y,
+                    packed_depth, &mapped_x, &mapped_y)
+              : nui_image_get_color_pixel_coordinates_from_depth_pixel_
+                    ? nui_image_get_color_pixel_coordinates_from_depth_pixel_(
+                          kNuiImageResolution640x480, nullptr, depth_x,
+                          depth_y, packed_depth, &mapped_x, &mapped_y)
+                    : E_NOTIMPL;
+      if (SUCCEEDED(hr)) {
+        *color_x = mapped_x;
+        *color_y = mapped_y;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool BuildColorViewAreaFromSkeleton(uint32_t* digital_zoom,
+                                      int32_t* center_x, int32_t* center_y) {
+    if (!digital_zoom || !center_x || !center_y ||
+        !latest_skeleton_frame_valid_.load(std::memory_order_acquire)) {
+      return false;
+    }
+
+    X_NUI_SKELETON_FRAME frame = {};
+    {
+      std::lock_guard<std::mutex> lock(latest_skeleton_frame_mutex_);
+      frame = latest_skeleton_frame_;
+    }
+
+    const uint32_t best_tracking_id =
+        best_tracking_id_.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+      const auto& skeleton = frame.skeleton_data[i];
+      if (skeleton.tracking_state != kNuiSkeletonTracked) {
+        continue;
+      }
+      if (best_tracking_id && skeleton.tracking_id != best_tracking_id) {
+        continue;
+      }
+      constexpr uint32_t kHeadJoint = 3;
+      if (skeleton.skeleton_position_tracking_state[kHeadJoint] == 0) {
+        continue;
+      }
+      int32_t head_color_x = 0;
+      int32_t head_color_y = 0;
+      if (!GetColorCoordinatesForSkeletonPoint(
+              skeleton.skeleton_positions[kHeadJoint], &head_color_x,
+              &head_color_y)) {
+        continue;
+      }
+      *digital_zoom = kNuiImageDigitalZoom2x;
+      *center_x = std::clamp<int32_t>(head_color_x - 320, -319, 319);
+      *center_y = std::clamp<int32_t>(head_color_y - 240, -239, 239);
+      return true;
+    }
+    return false;
+  }
+
   bool HasImageFrameReader() const {
     return sensor_ ||
            (nui_image_stream_get_next_frame_ &&
@@ -1030,15 +1432,56 @@ class KinectV1SkeletonRuntime {
     const uint32_t frame_number = frame->frame_number;
 
     NuiLockedRect rect = {};
-    const HRESULT lock_hr =
-        frame->frame_texture->LockRect(0, &rect, nullptr, 0);
+    NuiFrameTexture* locked_texture = frame->frame_texture;
+    NuiFrameTexture* depth_pixel_texture = nullptr;
+    BOOL near_mode = FALSE;
+    bool depth_pixel_frame = false;
+    HRESULT lock_hr = E_FAIL;
+
+    if (sensor_) {
+      const HRESULT pixel_hr =
+          sensor_->NuiImageFrameGetDepthImagePixelFrameTexture(
+              depth_stream_, const_cast<NuiImageFrame*>(frame), &near_mode,
+              &depth_pixel_texture);
+      if (SUCCEEDED(pixel_hr) && depth_pixel_texture) {
+        lock_hr = depth_pixel_texture->LockRect(0, &rect, nullptr, 0);
+        if (SUCCEEDED(lock_hr) && rect.bits &&
+            rect.pitch >=
+                static_cast<INT>(kNuiDepthWidth * sizeof(NuiDepthImagePixel))) {
+          locked_texture = depth_pixel_texture;
+          depth_pixel_frame = true;
+        } else {
+          if (SUCCEEDED(lock_hr)) {
+            depth_pixel_texture->UnlockRect(0);
+          }
+          depth_pixel_texture->Release();
+          depth_pixel_texture = nullptr;
+          rect = {};
+        }
+      }
+    }
+
+    if (!depth_pixel_frame) {
+      lock_hr = frame->frame_texture->LockRect(0, &rect, nullptr, 0);
+    }
     if (FAILED(lock_hr) || !rect.bits ||
-        rect.pitch < static_cast<INT>(kNuiDepthWidth * sizeof(uint16_t))) {
+        rect.pitch < static_cast<INT>(
+                         kNuiDepthWidth *
+                         (depth_pixel_frame ? sizeof(NuiDepthImagePixel)
+                                            : sizeof(uint16_t)))) {
+      if (depth_pixel_texture) {
+        depth_pixel_texture->Release();
+      }
       ReleaseImageFrame(depth_stream_, frame);
       return false;
     }
 
     uint32_t player_pixels = 0;
+    uint32_t remapped_player_pixels = 0;
+    uint32_t color_space_mapped_pixels = 0;
+    uint32_t color_space_player_pixels = 0;
+    uint32_t raw_player_mask = 0;
+    uint32_t guest_player_mask = 0;
     uint32_t depth_pixels = 0;
     uint16_t center_depth_mm = 0;
     {
@@ -1047,21 +1490,62 @@ class KinectV1SkeletonRuntime {
         latest_depth_.assign(kNuiDepthWidth * kNuiDepthHeight, 0);
       }
       for (uint32_t y = 0; y < kNuiDepthHeight; ++y) {
-        const auto* src = reinterpret_cast<const uint16_t*>(
-            rect.bits + static_cast<size_t>(y) * rect.pitch);
         auto* dst = &latest_depth_[y * kNuiDepthWidth];
-        for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
-          dst[x] = src[x];
+        if (depth_pixel_frame) {
+          const auto* src = reinterpret_cast<const NuiDepthImagePixel*>(
+              rect.bits + static_cast<size_t>(y) * rect.pitch);
+          for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
+            const uint32_t raw_player =
+                src[x].player_index & kNuiImagePlayerIndexMask;
+            const uint32_t guest_player =
+                RemapDepthPlayerIndex(raw_player) & kNuiImagePlayerIndexMask;
+            const uint16_t raw =
+                static_cast<uint16_t>((src[x].depth << 3) | raw_player);
+            const uint16_t packed = static_cast<uint16_t>(
+                (raw & ~uint16_t(kNuiImagePlayerIndexMask)) | guest_player);
+            dst[x] = packed;
+            if (raw_player) {
+              raw_player_mask |= 1u << raw_player;
+            }
+            if (guest_player) {
+              guest_player_mask |= 1u << guest_player;
+            }
+            if (raw_player && raw_player != guest_player) {
+              ++remapped_player_pixels;
+            }
+          }
+        } else {
+          const auto* src = reinterpret_cast<const uint16_t*>(
+              rect.bits + static_cast<size_t>(y) * rect.pitch);
+          for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
+            const uint16_t raw = src[x];
+            const uint32_t raw_player = raw & kNuiImagePlayerIndexMask;
+            const uint32_t guest_player =
+                RemapDepthPlayerIndex(raw_player) & kNuiImagePlayerIndexMask;
+            const uint16_t packed = static_cast<uint16_t>(
+                (raw & ~uint16_t(kNuiImagePlayerIndexMask)) | guest_player);
+            dst[x] = packed;
+            if (raw_player) {
+              raw_player_mask |= 1u << raw_player;
+            }
+            if (guest_player) {
+              guest_player_mask |= 1u << guest_player;
+            }
+            if (raw_player && raw_player != guest_player) {
+              ++remapped_player_pixels;
+            }
+          }
         }
       }
-      for (uint16_t packed : latest_depth_) {
-        if (packed >> 3) {
-          ++depth_pixels;
-        }
-        if (packed & 0x7) {
-          ++player_pixels;
-        }
-      }
+      DepthPlayerStats stats = CountDepthPlayerStats(latest_depth_);
+      depth_pixels = stats.depth_pixels;
+      player_pixels = stats.player_pixels;
+      guest_player_mask = stats.player_mask;
+
+      color_space_mapped_pixels = RebuildDepthColorSpaceFrame(
+          latest_depth_, latest_depth_color_space_, &color_space_player_pixels);
+      latest_depth_color_space_valid_.store(
+          !latest_depth_color_space_.empty(), std::memory_order_relaxed);
       center_depth_mm =
           latest_depth_[(kNuiDepthHeight / 2) * kNuiDepthWidth +
                         (kNuiDepthWidth / 2)] >>
@@ -1071,16 +1555,34 @@ class KinectV1SkeletonRuntime {
 
     pending_depth_timestamp_.store(frame_timestamp, std::memory_order_relaxed);
     pending_depth_frame_number_.store(frame_number, std::memory_order_relaxed);
-    frame->frame_texture->UnlockRect(0);
+    locked_texture->UnlockRect(0);
+    if (depth_pixel_texture) {
+      depth_pixel_texture->Release();
+    }
     ReleaseImageFrame(depth_stream_, frame);
     const uint32_t n =
         depth_frame_count_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 8 || (n & (n - 1)) == 0) {
       XELOGI(
           "Kinect v1 depth read #{}: frame={} pitch={} size={} "
-          "depth_pixels={} player_pixels={} center_mm={}",
+          "depth_pixels={} player_pixels={} remapped={} color_space={} "
+          "color_player={} raw_mask={:02X} guest_mask={:02X} center_mm={} "
+          "pixel_frame={} near={}",
           n, frame_number, rect.pitch, rect.size, depth_pixels, player_pixels,
-          center_depth_mm);
+          remapped_player_pixels, color_space_mapped_pixels,
+          color_space_player_pixels, raw_player_mask, guest_player_mask,
+          center_depth_mm, depth_pixel_frame ? 1 : 0, near_mode ? 1 : 0);
+    } else if (remapped_player_pixels || color_space_player_pixels) {
+      static std::atomic<uint32_t> player_update_log_count{0};
+      const uint32_t update_log =
+          player_update_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (update_log <= 16 || (update_log & (update_log - 1)) == 0) {
+        XELOGI(
+            "Kinect v1 depth player update #{}: player_pixels={} remapped={} "
+            "color_space={} color_player={} raw_mask={:02X} guest_mask={:02X}",
+            n, player_pixels, remapped_player_pixels, color_space_mapped_pixels,
+            color_space_player_pixels, raw_player_mask, guest_player_mask);
+      }
     }
     return true;
   }
@@ -1131,6 +1633,32 @@ class KinectV1SkeletonRuntime {
           "Kinect v1 depth-only guest buffer 384x240 pitch 768 at {:08X}",
           depth_only_stride_addr);
     }
+    uint32_t depth_color_stride_addr =
+        depth_color384_guest_addr_.load(std::memory_order_relaxed);
+    if (!depth_color_stride_addr) {
+      depth_color_stride_addr = memory->SystemHeapAlloc(stride_size);
+      if (depth_color_stride_addr) {
+        depth_color384_guest_addr_.store(depth_color_stride_addr,
+                                         std::memory_order_relaxed);
+        XELOGI(
+            "Kinect v1 depth color-space guest buffer 384x240 pitch 768 at "
+            "{:08X}",
+            depth_color_stride_addr);
+      }
+    }
+    uint32_t depth_color_only_stride_addr =
+        depth_color_only384_guest_addr_.load(std::memory_order_relaxed);
+    if (!depth_color_only_stride_addr) {
+      depth_color_only_stride_addr = memory->SystemHeapAlloc(stride_size);
+      if (depth_color_only_stride_addr) {
+        depth_color_only384_guest_addr_.store(depth_color_only_stride_addr,
+                                              std::memory_order_relaxed);
+        XELOGI(
+            "Kinect v1 depth-only color-space guest buffer 384x240 pitch 768 "
+            "at {:08X}",
+            depth_color_only_stride_addr);
+      }
+    }
 
     constexpr uint32_t mini_width = 80;
     constexpr uint32_t mini_height = 60;
@@ -1177,6 +1705,14 @@ class KinectV1SkeletonRuntime {
     auto* stride = memory->TranslateVirtual<uint8_t*>(stride_addr);
     auto* depth_only_stride =
         memory->TranslateVirtual<uint8_t*>(depth_only_stride_addr);
+    auto* depth_color_stride =
+        depth_color_stride_addr
+            ? memory->TranslateVirtual<uint8_t*>(depth_color_stride_addr)
+            : nullptr;
+    auto* depth_color_only_stride =
+        depth_color_only_stride_addr
+            ? memory->TranslateVirtual<uint8_t*>(depth_color_only_stride_addr)
+            : nullptr;
     auto* mini = mini_addr ? memory->TranslateVirtual<uint8_t*>(mini_addr)
                            : nullptr;
     auto* mini128 = mini128_addr
@@ -1215,6 +1751,28 @@ class KinectV1SkeletonRuntime {
             static_cast<uint8_t>(depth_only & 0xFF);
       }
     }
+    if (depth_color_stride && depth_color_only_stride &&
+        latest_depth_color_space_valid_.load(std::memory_order_relaxed) &&
+        latest_depth_color_space_.size() == kNuiDepthWidth * kNuiDepthHeight) {
+      for (uint32_t y = 0; y < kNuiDepthHeight; ++y) {
+        uint8_t* color_row =
+            depth_color_stride + y * stride_width * sizeof(uint16_t);
+        uint8_t* color_only_row =
+            depth_color_only_stride + y * stride_width * sizeof(uint16_t);
+        std::memset(color_row, 0, stride_width * sizeof(uint16_t));
+        std::memset(color_only_row, 0, stride_width * sizeof(uint16_t));
+        for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
+          const uint16_t packed =
+              latest_depth_color_space_[y * kNuiDepthWidth + x];
+          const uint16_t depth_only = packed & ~uint16_t(0x7);
+          color_row[x * 2] = static_cast<uint8_t>(packed >> 8);
+          color_row[x * 2 + 1] = static_cast<uint8_t>(packed & 0xFF);
+          color_only_row[x * 2] = static_cast<uint8_t>(depth_only >> 8);
+          color_only_row[x * 2 + 1] =
+              static_cast<uint8_t>(depth_only & 0xFF);
+        }
+      }
+    }
     // Also fill a title-managed NUI depth surface if the GPU shared-memory
     // uploader registered one. Same 384-wide, pitch-768,
     // big-endian layout as the stride buffer above. The registered address is a
@@ -1246,6 +1804,7 @@ class KinectV1SkeletonRuntime {
       for (uint32_t my = 0; my < mini_height; ++my) {
         for (uint32_t mx = 0; mx < mini_width; ++mx) {
           uint16_t best = 0xFFFF;
+          uint16_t best_player = 0xFFFF;
           for (uint32_t dy = 0; dy < 4; ++dy) {
             for (uint32_t dx = 0; dx < 4; ++dx) {
               const uint16_t packed =
@@ -1254,7 +1813,15 @@ class KinectV1SkeletonRuntime {
               if (packed && packed < best) {
                 best = packed;
               }
+              if ((packed & kNuiImagePlayerIndexMask) &&
+                  (packed >> 3) &&
+                  ((packed >> 3) < (best_player >> 3))) {
+                best_player = packed;
+              }
             }
+          }
+          if (best_player != 0xFFFF) {
+            best = best_player;
           }
           if (best == 0xFFFF) {
             best = 0;
@@ -1288,6 +1855,42 @@ class KinectV1SkeletonRuntime {
         std::memory_order_release);
     depth_guest_valid_.store(true, std::memory_order_release);
     SignalImageFrameEvent();
+  }
+
+  static void CopyColorWithViewArea(const std::vector<uint8_t>& source,
+                                    uint8_t* destination,
+                                    uint32_t digital_zoom, int32_t center_x,
+                                    int32_t center_y) {
+    if (digital_zoom != kNuiImageDigitalZoom2x) {
+      std::memcpy(destination, source.data(), source.size());
+      return;
+    }
+
+    constexpr int32_t crop_width = kNuiColorWidth / 2;
+    constexpr int32_t crop_height = kNuiColorHeight / 2;
+    const int32_t center_abs_x =
+        std::clamp<int32_t>(kNuiColorWidth / 2 + center_x, crop_width / 2,
+                            kNuiColorWidth - crop_width / 2);
+    const int32_t center_abs_y =
+        std::clamp<int32_t>(kNuiColorHeight / 2 + center_y, crop_height / 2,
+                            kNuiColorHeight - crop_height / 2);
+    const int32_t left =
+        std::clamp<int32_t>(center_abs_x - crop_width / 2, 0,
+                            kNuiColorWidth - crop_width);
+    const int32_t top =
+        std::clamp<int32_t>(center_abs_y - crop_height / 2, 0,
+                            kNuiColorHeight - crop_height);
+
+    for (uint32_t y = 0; y < kNuiColorHeight; ++y) {
+      const uint32_t src_y = static_cast<uint32_t>(top + (y / 2));
+      const uint8_t* src_row =
+          source.data() + src_y * kNuiColorWidth * 4;
+      uint8_t* dst_row = destination + y * kNuiColorWidth * 4;
+      for (uint32_t x = 0; x < kNuiColorWidth; ++x) {
+        const uint32_t src_x = static_cast<uint32_t>(left + (x / 2));
+        std::memcpy(dst_row + x * 4, src_row + src_x * 4, 4);
+      }
+    }
   }
 
   bool PollColorFrameOnce(DWORD wait_ms) {
@@ -1381,14 +1984,26 @@ class KinectV1SkeletonRuntime {
       if (latest_color_.size() != kNuiColorWidth * kNuiColorHeight * 4) {
         return;
       }
-      std::memcpy(dst, latest_color_.data(), latest_color_.size());
+      uint32_t digital_zoom = kNuiImageDigitalZoom1x;
+      int32_t view_center_x = 0;
+      int32_t view_center_y = 0;
+      const bool view_area_valid =
+          CopyColorViewArea(&digital_zoom, &view_center_x, &view_center_y);
+      std::vector<uint8_t> viewed_color;
+      const uint8_t* color_source = latest_color_.data();
+      if (view_area_valid && digital_zoom == kNuiImageDigitalZoom2x) {
+        viewed_color.resize(latest_color_.size());
+        CopyColorWithViewArea(latest_color_, viewed_color.data(),
+                              digital_zoom, view_center_x, view_center_y);
+        color_source = viewed_color.data();
+      }
+      std::memcpy(dst, color_source, latest_color_.size());
       if (yuv_dst) {
         auto clamp_byte = [](int value) -> uint8_t {
           return static_cast<uint8_t>(std::clamp(value, 0, 255));
         };
         for (uint32_t y = 0; y < kNuiColorHeight; ++y) {
-          const uint8_t* src_row =
-              latest_color_.data() + y * kNuiColorWidth * 4;
+          const uint8_t* src_row = color_source + y * kNuiColorWidth * 4;
           uint8_t* dst_row = yuv_dst + y * kNuiD3DColorYuvPitch;
           for (uint32_t x = 0; x < kNuiColorWidth; x += 2) {
             const uint8_t* p0 = src_row + x * 4;
@@ -1448,10 +2063,14 @@ class KinectV1SkeletonRuntime {
     }
 
     uint32_t tracked_count = 0;
+    uint32_t position_only_count = 0;
     uint32_t best_tracking_id = kNuiInvalidTrackingId;
     uint32_t best_skeleton_index = std::numeric_limits<uint32_t>::max();
     for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
       auto& skeleton = frame.skeleton_data[i];
+      if (skeleton.tracking_state == kNuiSkeletonPositionOnly) {
+        ++position_only_count;
+      }
       if (skeleton.tracking_state != kNuiSkeletonTracked) {
         continue;
       }
@@ -1463,7 +2082,8 @@ class KinectV1SkeletonRuntime {
     }
 
     X_NUI_SKELETON_FRAME guest_frame = {};
-    ConvertSkeletonFrameToGuest(frame, &guest_frame);
+    PublishDepthPlayerIndexRemap(frame);
+    ConvertSkeletonFrameToGuest(frame, &guest_frame, best_tracking_id);
     {
       std::lock_guard<std::mutex> latest_lock(latest_skeleton_frame_mutex_);
       latest_skeleton_frame_ = guest_frame;
@@ -1485,15 +2105,22 @@ class KinectV1SkeletonRuntime {
     const bool tracked_count_changed =
         tracked_count != last_logged_tracked_count_.exchange(
                              tracked_count, std::memory_order_relaxed);
+    const bool position_only_count_changed =
+        position_only_count != last_logged_position_only_count_.exchange(
+                                   position_only_count,
+                                   std::memory_order_relaxed);
     const bool host_player_index_changed =
         selected_host_player_index != last_logged_host_player_index_.exchange(
                                           selected_host_player_index,
                                           std::memory_order_relaxed);
-    if (tracked_count_changed || host_player_index_changed) {
+    if (tracked_count_changed || position_only_count_changed ||
+        host_player_index_changed) {
       XELOGI(
-          "Kinect v1 skeleton frame: tracked_count={} best_host_id={} "
+          "Kinect v1 skeleton frame: tracked_count={} position_only={} "
+          "best_host_id={} "
           "host_player_index={}",
-          tracked_count, best_tracking_id, selected_host_player_index);
+          tracked_count, position_only_count, best_tracking_id,
+          selected_host_player_index);
     }
     if (published == 1 || published % 300 == 0) {
       XELOGI("Kinect v1 skeleton guest frame published: published={} sdk={}",
@@ -1512,7 +2139,8 @@ class KinectV1SkeletonRuntime {
   }
 
   static void ConvertSkeletonFrameToGuest(
-      const NuiSkeletonFrame& host_frame, X_NUI_SKELETON_FRAME* guest_frame) {
+      const NuiSkeletonFrame& host_frame, X_NUI_SKELETON_FRAME* guest_frame,
+      uint32_t bound_tracking_id) {
     std::memset(guest_frame, 0, sizeof(*guest_frame));
     guest_frame->timestamp = static_cast<int64_t>(host_frame.timestamp.QuadPart);
     guest_frame->frame_number = host_frame.frame_number;
@@ -1523,12 +2151,9 @@ class KinectV1SkeletonRuntime {
                      host_frame.normal_to_gravity);
 
     // vNormalToGravity is the "up" vector titles feed to NuiTransformMatrixLevel
-    // to level the skeleton against camera tilt (see the XDK's own
-    // AtgNuiCommon::ApplyTiltCorrectionInPlayerSpace). The Windows Kinect v1 SDK
-    // leaves it zero, which makes a tilted-camera pose read wrong even with
-    // perfect joints. Synthesize it from the floor clip plane normal exactly as
-    // the XDK does ("synthesize it from the floor plane if that data is
-    // present"), falling back to straight up.
+    // to level the skeleton against camera tilt. The Windows Kinect v1 SDK often
+    // leaves it zero; reporting a noisy floor-derived normal makes head-relative
+    // camera code over-correct, so use straight up unless the SDK supplies one.
     {
       const float gx = host_frame.normal_to_gravity.x;
       const float gy = host_frame.normal_to_gravity.y;
@@ -1536,19 +2161,9 @@ class KinectV1SkeletonRuntime {
       const bool gravity_zero = std::fabs(gx) < 1e-6f &&
                                 std::fabs(gy) < 1e-6f && std::fabs(gz) < 1e-6f;
       if (gravity_zero) {
-        const float fx = host_frame.floor_clip_plane.x;
-        const float fy = host_frame.floor_clip_plane.y;
-        const float fz = host_frame.floor_clip_plane.z;
-        const float mag = std::sqrt(fx * fx + fy * fy + fz * fz);
-        if (mag > 1e-6f) {
-          guest_frame->normal_to_gravity.x = fx / mag;
-          guest_frame->normal_to_gravity.y = fy / mag;
-          guest_frame->normal_to_gravity.z = fz / mag;
-        } else {
-          guest_frame->normal_to_gravity.x = 0.0f;
-          guest_frame->normal_to_gravity.y = 1.0f;
-          guest_frame->normal_to_gravity.z = 0.0f;
-        }
+        guest_frame->normal_to_gravity.x = 0.0f;
+        guest_frame->normal_to_gravity.y = 1.0f;
+        guest_frame->normal_to_gravity.z = 0.0f;
         guest_frame->normal_to_gravity.w = 0.0f;
       }
     }
@@ -1558,8 +2173,14 @@ class KinectV1SkeletonRuntime {
       auto& guest_skeleton = guest_frame->skeleton_data[i];
       guest_skeleton.tracking_state = host_skeleton.tracking_state;
       guest_skeleton.tracking_id = host_skeleton.tracking_id;
-      guest_skeleton.enrollment_index = host_skeleton.enrollment_index;
-      guest_skeleton.user_index = host_skeleton.user_index;
+      if (host_skeleton.tracking_state == kNuiSkeletonTracked &&
+          host_skeleton.tracking_id == bound_tracking_id) {
+        guest_skeleton.enrollment_index = 0;
+        guest_skeleton.user_index = 0;
+      } else {
+        guest_skeleton.enrollment_index = kNuiInvalidEnrollmentIndex;
+        guest_skeleton.user_index = kNuiInvalidUserIndex;
+      }
       WriteGuestVector(guest_skeleton.position, host_skeleton.position);
       for (uint32_t j = 0; j < kNuiSkeletonPositionCount; ++j) {
         WriteGuestVector(guest_skeleton.skeleton_positions[j],
@@ -1688,6 +2309,11 @@ class KinectV1SkeletonRuntime {
   NuiImageStreamOpenFn nui_image_stream_open_ = nullptr;
   NuiImageStreamGetNextFrameFn nui_image_stream_get_next_frame_ = nullptr;
   NuiImageStreamReleaseFrameFn nui_image_stream_release_frame_ = nullptr;
+  NuiImageGetColorPixelCoordinatesFromDepthPixelFn
+      nui_image_get_color_pixel_coordinates_from_depth_pixel_ = nullptr;
+  NuiImageGetColorPixelCoordinateFrameFromDepthPixelFrameAtResolutionFn
+      nui_image_get_color_pixel_coordinate_frame_from_depth_pixel_frame_at_resolution_ =
+          nullptr;
   NuiSkeletonTrackingEnableFn nui_skeleton_tracking_enable_ = nullptr;
   NuiSkeletonGetNextFrameFn nui_skeleton_get_next_frame_ = nullptr;
   NuiSkeletonSetTrackedSkeletonsFn nui_skeleton_set_tracked_skeletons_ = nullptr;
@@ -1698,6 +2324,8 @@ class KinectV1SkeletonRuntime {
   HANDLE color_stream_ = nullptr;
   int sensor_count_ = 0;
   bool started_ = false;
+  bool skeleton_tracking_enabled_ = false;
+  DWORD skeleton_tracking_flags_ = kNuiSkeletonTrackingAutomatic;
   std::atomic_bool poller_running_ = false;
   std::atomic_bool color_poller_running_ = false;
   std::atomic<uint32_t> skeleton_no_data_count_ = 0;
@@ -1712,9 +2340,15 @@ class KinectV1SkeletonRuntime {
   std::atomic<uint32_t> tracked_skeleton_count_ = 0;
   std::atomic<uint32_t> best_tracking_id_ = kNuiInvalidTrackingId;
   std::atomic<uint32_t> selected_host_player_index_ = 0;
+  std::array<std::atomic<uint32_t>, kNuiImagePlayerIndexMask + 1>
+      depth_player_index_remap_{};
+  std::atomic<uint32_t> depth_single_guest_player_index_ = 0;
   mutable std::mutex latest_depth_mutex_;
   std::vector<uint16_t> latest_depth_;
+  std::vector<uint16_t> latest_depth_color_space_;
+  std::vector<LONG> depth_to_color_coordinates_;
   std::atomic_bool latest_depth_valid_ = false;
+  std::atomic_bool latest_depth_color_space_valid_ = false;
   std::atomic<int64_t> pending_depth_timestamp_ = 0;
   std::atomic<uint32_t> pending_depth_frame_number_ = 0;
   std::atomic<int64_t> latest_depth_timestamp_ = 0;
@@ -1724,6 +2358,8 @@ class KinectV1SkeletonRuntime {
   std::atomic<uint32_t> depth_guest_addr_ = 0;
   std::atomic<uint32_t> depth384_guest_addr_ = 0;
   std::atomic<uint32_t> depth_only384_guest_addr_ = 0;
+  std::atomic<uint32_t> depth_color384_guest_addr_ = 0;
+  std::atomic<uint32_t> depth_color_only384_guest_addr_ = 0;
   std::atomic<uint32_t> mini_depth_guest_addr_ = 0;
   std::atomic<uint32_t> mini128_depth_guest_addr_ = 0;
   std::atomic<uint32_t> mini128_depth_only_guest_addr_ = 0;
@@ -1739,6 +2375,8 @@ class KinectV1SkeletonRuntime {
   std::atomic<uint32_t> color_guest_addr_ = 0;
   std::atomic<uint32_t> color_yuv_guest_addr_ = 0;
   std::atomic<uint32_t> last_logged_tracked_count_ =
+      std::numeric_limits<uint32_t>::max();
+  std::atomic<uint32_t> last_logged_position_only_count_ =
       std::numeric_limits<uint32_t>::max();
   std::atomic<uint32_t> last_logged_host_player_index_ =
       std::numeric_limits<uint32_t>::max();
@@ -2003,6 +2641,26 @@ uint32_t GetNuiDepthOnly384GuestAddress() {
   return 0;
 }
 
+uint32_t GetNuiDepthColorSpace384GuestAddress() {
+#if XE_PLATFORM_WIN32
+  auto& runtime = GetKinectV1SkeletonRuntime();
+  if (runtime.IsReady()) {
+    return runtime.DepthColorSpace384GuestAddress();
+  }
+#endif
+  return 0;
+}
+
+uint32_t GetNuiDepthColorSpaceOnly384GuestAddress() {
+#if XE_PLATFORM_WIN32
+  auto& runtime = GetKinectV1SkeletonRuntime();
+  if (runtime.IsReady()) {
+    return runtime.DepthColorSpaceOnly384GuestAddress();
+  }
+#endif
+  return 0;
+}
+
 uint32_t GetNuiColorYuvGuestAddress() {
 #if XE_PLATFORM_WIN32
   auto& runtime = GetKinectV1SkeletonRuntime();
@@ -2015,6 +2673,9 @@ uint32_t GetNuiColorYuvGuestAddress() {
 
 std::atomic<uint32_t> g_nui_image_texture_guest_addr{0};
 std::atomic<uint32_t> g_nui_depth_only_image_texture_guest_addr{0};
+std::atomic<uint32_t> g_nui_depth_color_space_image_texture_guest_addr{0};
+std::atomic<uint32_t>
+    g_nui_depth_color_space_only_image_texture_guest_addr{0};
 std::atomic<uint32_t> g_nui_color_image_texture_guest_addr{0};
 std::atomic<uint32_t> g_nui_color_yuv_image_texture_guest_addr{0};
 std::atomic<uint32_t> g_nui_mini_depth_image_texture_guest_addr{0};
@@ -2150,6 +2811,20 @@ uint32_t GetNuiDepthOnlyImageTextureGuestAddress() {
       kNuiD3DDepthStridePixels, "depth-only");
 }
 
+uint32_t GetNuiDepthColorSpaceImageTextureGuestAddress() {
+  return GetNuiDepthTextureGuestAddress(
+      g_nui_depth_color_space_image_texture_guest_addr,
+      GetNuiDepthColorSpace384GuestAddress(), kNuiD3DDepthWidth,
+      kNuiD3DDepthHeight, kNuiD3DDepthStridePixels, "depth+player color-space");
+}
+
+uint32_t GetNuiDepthColorSpaceOnlyImageTextureGuestAddress() {
+  return GetNuiDepthTextureGuestAddress(
+      g_nui_depth_color_space_only_image_texture_guest_addr,
+      GetNuiDepthColorSpaceOnly384GuestAddress(), kNuiD3DDepthWidth,
+      kNuiD3DDepthHeight, kNuiD3DDepthStridePixels, "depth-only color-space");
+}
+
 uint32_t GetNuiMiniDepthImageTextureGuestAddress() {
   return GetNuiDepthTextureGuestAddress(
       g_nui_mini_depth_image_texture_guest_addr,
@@ -2241,6 +2916,12 @@ bool IsNuiImageTextureGuestAddress(uint32_t texture) {
   const uint32_t depth_only_texture =
       g_nui_depth_only_image_texture_guest_addr.load(
           std::memory_order_relaxed);
+  const uint32_t depth_color_space_texture =
+      g_nui_depth_color_space_image_texture_guest_addr.load(
+          std::memory_order_relaxed);
+  const uint32_t depth_color_space_only_texture =
+      g_nui_depth_color_space_only_image_texture_guest_addr.load(
+          std::memory_order_relaxed);
   const uint32_t color_texture =
       g_nui_color_image_texture_guest_addr.load(std::memory_order_relaxed);
   const uint32_t color_yuv_texture =
@@ -2252,6 +2933,8 @@ bool IsNuiImageTextureGuestAddress(uint32_t texture) {
           std::memory_order_relaxed);
   return texture &&
          (texture == depth_texture || texture == depth_only_texture ||
+          texture == depth_color_space_texture ||
+          texture == depth_color_space_only_texture ||
           texture == color_texture || texture == color_yuv_texture ||
           texture == mini_depth_texture || texture == mini_depth_only_texture);
 }
@@ -2285,6 +2968,12 @@ bool LockNuiImageTextureToGuest(uint32_t texture, uint32_t level,
                      std::memory_order_relaxed);
   const bool is_depth_only =
       texture == g_nui_depth_only_image_texture_guest_addr.load(
+                     std::memory_order_relaxed);
+  const bool is_depth_color_space =
+      texture == g_nui_depth_color_space_image_texture_guest_addr.load(
+                     std::memory_order_relaxed);
+  const bool is_depth_color_space_only =
+      texture == g_nui_depth_color_space_only_image_texture_guest_addr.load(
                      std::memory_order_relaxed);
   const bool is_mini_depth_only =
       texture == g_nui_mini_depth_only_image_texture_guest_addr.load(
@@ -2320,6 +3009,9 @@ bool LockNuiImageTextureToGuest(uint32_t texture, uint32_t level,
       : is_color_yuv       ? GetNuiColorYuvGuestAddress()
       : is_mini_depth_only ? GetNuiMini128DepthOnlyGuestAddress()
       : is_mini_depth      ? GetNuiMini128DepthGuestAddress()
+      : is_depth_color_space_only
+          ? GetNuiDepthColorSpaceOnly384GuestAddress()
+      : is_depth_color_space ? GetNuiDepthColorSpace384GuestAddress()
       : is_depth_only      ? GetNuiDepthOnly384GuestAddress()
                            : GetNuiDepth384GuestAddress();
   if (!image) {
@@ -2330,6 +3022,9 @@ bool LockNuiImageTextureToGuest(uint32_t texture, uint32_t level,
            : is_color_yuv       ? "color-yuv"
            : is_mini_depth_only ? "mini-depth-only"
            : is_mini_depth      ? "mini-depth+player"
+           : is_depth_color_space_only
+               ? "depth-only color-space"
+           : is_depth_color_space ? "depth+player color-space"
            : is_depth_only      ? "depth-only"
                                 : "depth+player");
     return true;
@@ -2349,6 +3044,9 @@ bool LockNuiImageTextureToGuest(uint32_t texture, uint32_t level,
            : is_color_yuv       ? "color-yuv"
            : is_mini_depth_only ? "mini-depth-only"
            : is_mini_depth      ? "mini-depth+player"
+           : is_depth_color_space_only
+               ? "depth-only color-space"
+           : is_depth_color_space ? "depth+player color-space"
            : is_depth_only      ? "depth-only"
                                 : "depth+player",
            n,
@@ -2376,11 +3074,13 @@ uint32_t GetNuiTextureForImageType(uint32_t image_type) {
     case kNuiImageTypeDepth80x60:
       return GetNuiMiniDepthOnlyImageTextureGuestAddress();
     case kNuiImageTypeDepthAndPlayerIndex:
-    case kNuiImageTypeDepthAndPlayerIndexInColorSpace:
       return GetNuiImageTextureGuestAddress();
+    case kNuiImageTypeDepthAndPlayerIndexInColorSpace:
+      return GetNuiDepthColorSpaceImageTextureGuestAddress();
     case kNuiImageTypeDepth:
-    case kNuiImageTypeDepthInColorSpace:
       return GetNuiDepthOnlyImageTextureGuestAddress();
+    case kNuiImageTypeDepthInColorSpace:
+      return GetNuiDepthColorSpaceOnlyImageTextureGuestAddress();
     default:
       return 0;
   }
@@ -2394,6 +3094,23 @@ int64_t GetNuiImageTimestamp(uint32_t image_type) {
 uint32_t GetNuiImageFrameNumberForType(uint32_t image_type) {
   return IsNuiColorImageType(image_type) ? GetNuiColorFrameNumber()
                                          : GetNuiDepthFrameNumber();
+}
+
+bool GetNuiColorViewArea(uint32_t* digital_zoom, int32_t* center_x,
+                         int32_t* center_y) {
+  if (!digital_zoom || !center_x || !center_y) {
+    return false;
+  }
+  *digital_zoom = kNuiImageDigitalZoom1x;
+  *center_x = 0;
+  *center_y = 0;
+#if XE_PLATFORM_WIN32
+  auto& runtime = GetKinectV1SkeletonRuntime();
+  if (runtime.IsReady()) {
+    return runtime.CopyColorViewArea(digital_zoom, center_x, center_y);
+  }
+#endif
+  return false;
 }
 
 uint32_t GetNuiImageFrameNodeGuestAddress(uint32_t image_type,
@@ -2435,14 +3152,23 @@ uint32_t GetNuiImageFrameNodeGuestAddress(uint32_t image_type,
   xe::store_and_swap<uint32_t>(p + 0x10, resolution);
   xe::store_and_swap<uint32_t>(p + 0x14, texture);
   xe::store_and_swap<uint32_t>(p + 0x18, 0);
+  uint32_t digital_zoom = kNuiImageDigitalZoom1x;
+  int32_t view_center_x = 0;
+  int32_t view_center_y = 0;
+  const bool view_area_valid =
+      GetNuiColorViewArea(&digital_zoom, &view_center_x, &view_center_y);
+  xe::store_and_swap<uint32_t>(p + 0x1C, digital_zoom);
+  xe::store_and_swap<int32_t>(p + 0x20, view_center_x);
+  xe::store_and_swap<int32_t>(p + 0x24, view_center_y);
 
   static std::atomic<uint32_t> log_count{0};
   const uint32_t n = log_count.fetch_add(1, std::memory_order_relaxed) + 1;
   if (n <= 16 || (n & (n - 1)) == 0) {
     XELOGI(
         "Kinect v1 NUI image frame #{}: type={} res={} timestamp={} frame={} "
-        "texture={:08X}",
-        n, image_type, resolution, timestamp, frame_number, texture);
+        "texture={:08X} view_area={} zoom={} center=({}, {})",
+        n, image_type, resolution, timestamp, frame_number, texture,
+        view_area_valid ? 1 : 0, digital_zoom, view_center_x, view_center_y);
   }
   return addr;
 }
@@ -2884,6 +3610,17 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
           request_words[0]);
       if (req) {
         const uint32_t opcode = req[0];
+        static std::atomic<uint32_t> camera_request_log_count{0};
+        const uint32_t camera_log =
+            camera_request_log_count.fetch_add(1, std::memory_order_relaxed) +
+            1;
+        if (camera_log <= 32 || (camera_log & (camera_log - 1)) == 0) {
+          XELOGI(
+              "KINECT: XamXStudioRequest(00001003) camera #{} opcode={:08X} "
+              "req={:08X} args=[{:08X} {:08X} {:08X}]",
+              camera_log, opcode, request_words[0], uint32_t(req[1]),
+              uint32_t(req[2]), uint32_t(req[3]));
+        }
         switch (opcode) {
           case 0x00000000:
             // config-count query (nuiGfxInit's first call): report config 4
@@ -3073,6 +3810,37 @@ dword_result_t XamNuiGetFanRate_entry() {
   return 0;
 }
 DECLARE_XAM_EXPORT1(XamNuiGetFanRate, kNone, kStub);
+
+dword_result_t XamFitnessGetCurrentBodyProfileRecord_entry(
+    unknown_t arg0, unknown_t arg1, unknown_t arg2, unknown_t arg3) {
+  XELOGI(
+      "KINECT: XamFitnessGetCurrentBodyProfileRecord args=[{:08X} {:08X} "
+      "{:08X} {:08X}]",
+      arg0.value(), arg1.value(), arg2.value(), arg3.value());
+  if (!kernel_state()) {
+    return X_E_INVALIDARG;
+  }
+  const uint32_t candidates[] = {arg0.value(), arg1.value(), arg2.value(),
+                                 arg3.value()};
+  X_NUI_FITNESS_BODY_PROFILE_RECORD* body_profile = nullptr;
+  for (const uint32_t candidate : candidates) {
+    if (candidate < 0x10000) {
+      continue;
+    }
+    body_profile =
+        kernel_state()->memory()->TranslateVirtual<
+            X_NUI_FITNESS_BODY_PROFILE_RECORD*>(candidate);
+    if (body_profile) {
+      break;
+    }
+  }
+  if (!body_profile) {
+    return X_E_INVALIDARG;
+  }
+  std::memset(body_profile, 0, sizeof(*body_profile));
+  return X_E_NOTFOUND;
+}
+DECLARE_XAM_EXPORT1(XamFitnessGetCurrentBodyProfileRecord, kNone, kStub);
 
 // XamNuiGetTrueColorInfo (xam ord 0x8DF).
 // Internal XAM export (not in the public xam.h), resolved dynamically by titles
