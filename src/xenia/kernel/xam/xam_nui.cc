@@ -50,6 +50,7 @@ constexpr uint32_t kNuiInvalidTrackingId = 0;
 constexpr uint32_t kNuiSyntheticTrackingId = 1;
 constexpr uint32_t kNuiSkeletonCount = 6;
 constexpr uint32_t kNuiSkeletonPositionCount = 20;
+constexpr uint32_t kNuiSkeletonNotTracked = 0;
 constexpr uint32_t kNuiSkeletonPositionOnly = 1;
 constexpr uint32_t kNuiSkeletonTracked = 2;
 constexpr uint32_t kNuiImagePlayerIndexMask = 0x7;
@@ -512,9 +513,9 @@ class KinectV1SkeletonRuntime {
   }
 
   uint32_t BestSkeletonIndex() const {
-    const uint32_t player_index =
-        selected_host_player_index_.load(std::memory_order_relaxed);
-    return player_index ? player_index - 1 : 0xFFFFFFFFu;
+    return tracked_skeleton_count_.load(std::memory_order_relaxed)
+               ? 0
+               : 0xFFFFFFFFu;
   }
 
   uint32_t LatestSkeletonFrameNumber() const {
@@ -1089,26 +1090,67 @@ class KinectV1SkeletonRuntime {
     depth_single_guest_player_index_.store(0, std::memory_order_relaxed);
   }
 
-  void PublishDepthPlayerIndexRemap(const NuiSkeletonFrame& frame) {
+  void PublishDepthPlayerIndexRemap(const NuiSkeletonFrame& frame,
+                                    uint32_t bound_tracking_id) {
     std::array<uint32_t, kNuiImagePlayerIndexMask + 1> remap{};
     uint32_t tracked_count = 0;
     uint32_t single_guest_player_index = 0;
-    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-      const auto& skeleton = frame.skeleton_data[i];
-      if (skeleton.tracking_state != kNuiSkeletonTracked) {
-        continue;
+    uint32_t next_guest_player_index = 2;
+    // Xbox samples use SkeletonData slot + 1 as the segmentation index.
+    // ConvertSkeletonFrameToGuest publishes the bound body in guest slot 0, so
+    // remap host depth bits into that same guest skeleton slot space.
+    auto map_skeleton = [&](const NuiSkeletonData& skeleton,
+                            uint32_t host_player_index,
+                            uint32_t guest_player_index) {
+      if (skeleton.tracking_state != kNuiSkeletonTracked ||
+          !guest_player_index ||
+          guest_player_index > kNuiImagePlayerIndexMask) {
+        return false;
       }
-      const uint32_t guest_player_index = i + 1;
-      uint32_t host_player_index =
-          skeleton.user_index & kNuiImagePlayerIndexMask;
-      if (!host_player_index || host_player_index > kNuiSkeletonCount) {
-        host_player_index = guest_player_index;
+      if (!host_player_index || host_player_index > kNuiImagePlayerIndexMask) {
+        return false;
       }
       remap[host_player_index] = guest_player_index;
       if (!single_guest_player_index) {
         single_guest_player_index = guest_player_index;
       }
       ++tracked_count;
+      return true;
+    };
+
+    if (bound_tracking_id != kNuiInvalidTrackingId) {
+      for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+        const auto& skeleton = frame.skeleton_data[i];
+        if (skeleton.tracking_id == bound_tracking_id &&
+            map_skeleton(skeleton, i + 1, 1)) {
+          break;
+        }
+      }
+    }
+
+    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+      const auto& skeleton = frame.skeleton_data[i];
+      if (skeleton.tracking_state != kNuiSkeletonTracked) {
+        continue;
+      }
+      if (bound_tracking_id != kNuiInvalidTrackingId &&
+          skeleton.tracking_id == bound_tracking_id) {
+        continue;
+      }
+      while (next_guest_player_index <= kNuiImagePlayerIndexMask) {
+        bool used = false;
+        for (uint32_t mapped : remap) {
+          used = used || mapped == next_guest_player_index;
+        }
+        if (!used) {
+          break;
+        }
+        ++next_guest_player_index;
+      }
+      if (!map_skeleton(skeleton, i + 1, next_guest_player_index)) {
+        continue;
+      }
+      ++next_guest_player_index;
     }
     for (uint32_t i = 0; i < remap.size(); ++i) {
       depth_player_index_remap_[i].store(remap[i], std::memory_order_relaxed);
@@ -2020,10 +2062,12 @@ class KinectV1SkeletonRuntime {
             const int v =
                 ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
             const uint32_t out = x * 2;
-            dst_row[out + 0] = clamp_byte(y0);
-            dst_row[out + 1] = clamp_byte(u);
-            dst_row[out + 2] = clamp_byte(y1);
-            dst_row[out + 3] = clamp_byte(v);
+            // NUI COLOR_YUV is exposed as UYVY on Xbox 360. The matching
+            // D3DFMT_YUY2 texture fetch uses 8-in-16 endian swapping.
+            dst_row[out + 0] = clamp_byte(u);
+            dst_row[out + 1] = clamp_byte(y0);
+            dst_row[out + 2] = clamp_byte(v);
+            dst_row[out + 3] = clamp_byte(y1);
           }
         }
       }
@@ -2082,7 +2126,7 @@ class KinectV1SkeletonRuntime {
     }
 
     X_NUI_SKELETON_FRAME guest_frame = {};
-    PublishDepthPlayerIndexRemap(frame);
+    PublishDepthPlayerIndexRemap(frame, best_tracking_id);
     ConvertSkeletonFrameToGuest(frame, &guest_frame, best_tracking_id);
     {
       std::lock_guard<std::mutex> latest_lock(latest_skeleton_frame_mutex_);
@@ -2092,11 +2136,11 @@ class KinectV1SkeletonRuntime {
     tracked_skeleton_count_.store(tracked_count, std::memory_order_relaxed);
     best_tracking_id_.store(tracked_count ? best_tracking_id : 0,
                             std::memory_order_relaxed);
-    const uint32_t selected_host_player_index =
-        tracked_count &&
-                best_skeleton_index != std::numeric_limits<uint32_t>::max()
-            ? best_skeleton_index + 1
-            : 0;
+    uint32_t selected_host_player_index = 0;
+    if (tracked_count &&
+        best_skeleton_index != std::numeric_limits<uint32_t>::max()) {
+      selected_host_player_index = best_skeleton_index + 1;
+    }
     selected_host_player_index_.store(selected_host_player_index,
                                       std::memory_order_relaxed);
     const uint32_t published =
@@ -2169,12 +2213,21 @@ class KinectV1SkeletonRuntime {
     }
 
     for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-      const auto& host_skeleton = host_frame.skeleton_data[i];
       auto& guest_skeleton = guest_frame->skeleton_data[i];
+      guest_skeleton.tracking_state = kNuiSkeletonNotTracked;
+      guest_skeleton.enrollment_index = kNuiInvalidEnrollmentIndex;
+      guest_skeleton.user_index = kNuiInvalidUserIndex;
+    }
+
+    std::array<bool, kNuiSkeletonCount> copied{};
+    uint32_t next_guest_index = 0;
+    auto copy_skeleton = [&](uint32_t host_index, uint32_t guest_index,
+                             bool bound) {
+      const auto& host_skeleton = host_frame.skeleton_data[host_index];
+      auto& guest_skeleton = guest_frame->skeleton_data[guest_index];
       guest_skeleton.tracking_state = host_skeleton.tracking_state;
       guest_skeleton.tracking_id = host_skeleton.tracking_id;
-      if (host_skeleton.tracking_state == kNuiSkeletonTracked &&
-          host_skeleton.tracking_id == bound_tracking_id) {
+      if (bound) {
         guest_skeleton.enrollment_index = 0;
         guest_skeleton.user_index = 0;
       } else {
@@ -2189,6 +2242,41 @@ class KinectV1SkeletonRuntime {
             host_skeleton.skeleton_position_tracking_state[j];
       }
       guest_skeleton.quality_flags = host_skeleton.quality_flags;
+      copied[host_index] = true;
+    };
+
+    if (bound_tracking_id != kNuiInvalidTrackingId) {
+      for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+        const auto& host_skeleton = host_frame.skeleton_data[i];
+        if (host_skeleton.tracking_state == kNuiSkeletonTracked &&
+            host_skeleton.tracking_id == bound_tracking_id) {
+          copy_skeleton(i, next_guest_index++, true);
+          break;
+        }
+      }
+    }
+
+    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+      if (next_guest_index >= kNuiSkeletonCount) {
+        break;
+      }
+      if (copied[i] ||
+          host_frame.skeleton_data[i].tracking_state != kNuiSkeletonTracked) {
+        continue;
+      }
+      copy_skeleton(i, next_guest_index++, false);
+    }
+
+    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+      if (next_guest_index >= kNuiSkeletonCount) {
+        break;
+      }
+      if (copied[i] ||
+          host_frame.skeleton_data[i].tracking_state !=
+              kNuiSkeletonPositionOnly) {
+        continue;
+      }
+      copy_skeleton(i, next_guest_index++, false);
     }
   }
 
