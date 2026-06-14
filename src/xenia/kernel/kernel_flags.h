@@ -20,5 +20,10 @@ DECLARE_int32(xam_nui_initial_skeleton_wait_ms);
 DECLARE_int32(xam_nui_skeleton_tracking_flags);
 DECLARE_bool(xam_nui_drive_tracked_skeletons);
 DECLARE_bool(xam_nui_silhouette_segment);
+DECLARE_bool(xam_nui_color_crop_to_view);
+DECLARE_int32(xam_nui_color_crop_zoom_percent);
+DECLARE_int32(xam_nui_color_view_y_offset);
+DECLARE_int32(xam_nui_color_view_x_offset);
+DECLARE_bool(xam_nui_synthesize_head_for_facecam);
 
 #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
