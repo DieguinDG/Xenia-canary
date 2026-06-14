@@ -56,6 +56,17 @@ constexpr uint32_t kNuiSkeletonPositionCount = 20;
 constexpr uint32_t kNuiSkeletonNotTracked = 0;
 constexpr uint32_t kNuiSkeletonPositionOnly = 1;
 constexpr uint32_t kNuiSkeletonTracked = 2;
+
+// NUI_SKELETON_POSITION_INDEX order (Kinect v1). Used by the skeleton-value
+// diagnostic so dumped joints are human-readable.
+constexpr const char* kNuiJointNames[kNuiSkeletonPositionCount] = {
+    "HIP_CENTER",    "SPINE",         "SHOULDER_CENTER", "HEAD",
+    "SHOULDER_LEFT", "ELBOW_LEFT",    "WRIST_LEFT",      "HAND_LEFT",
+    "SHOULDER_RIGHT","ELBOW_RIGHT",   "WRIST_RIGHT",     "HAND_RIGHT",
+    "HIP_LEFT",      "KNEE_LEFT",     "ANKLE_LEFT",      "FOOT_LEFT",
+    "HIP_RIGHT",     "KNEE_RIGHT",    "ANKLE_RIGHT",     "FOOT_RIGHT"};
+// NUI_SKELETON_POSITION_TRACKING_STATE: 0=NOT_TRACKED 1=INFERRED 2=TRACKED.
+constexpr const char* kNuiJointStateNames[3] = {"NOT", "INF", "TRK"};
 constexpr uint32_t kNuiImagePlayerIndexMask = 0x7;
 constexpr float kNuiDepthFocalLength320x240 = 285.63f;
 constexpr uint32_t kNuiImageDigitalZoom1x = 0;
@@ -2620,8 +2631,112 @@ class KinectV1SkeletonRuntime {
       XELOGI("Kinect v1 skeleton guest frame published: published={} sdk={}",
              published, frame.frame_number);
     }
+    AccumulateHeadJitter(frame, best_skeleton_index);
+    DumpSkeletonValues(frame, best_skeleton_index, published);
     SignalSkeletonFrameEvent();
     return true;
+  }
+
+  // Track the HEAD joint's frame-to-frame displacement for the tracked body,
+  // every frame, so the NUI-VALUES dump can report the true raw jitter (the
+  // per-dump head_dpos samples 30 frames apart and so mixes in real movement).
+  void AccumulateHeadJitter(const NuiSkeletonFrame& frame,
+                            uint32_t best_skeleton_index) {
+    if (cvars::xam_nui_log_skeleton_values <= 0) {
+      return;
+    }
+    if (best_skeleton_index >= kNuiSkeletonCount) {
+      last_frame_head_valid_ = false;
+      return;
+    }
+    const auto& head = frame.skeleton_data[best_skeleton_index].skeleton_positions[3];
+    if (last_frame_head_valid_) {
+      const float dx = head.x - last_frame_head_[0];
+      const float dy = head.y - last_frame_head_[1];
+      const float dz = head.z - last_frame_head_[2];
+      const double d = std::sqrt(double(dx * dx + dy * dy + dz * dz));
+      if (jitter_count_ == 0) {
+        jitter_min_ = jitter_max_ = d;
+      } else {
+        jitter_min_ = std::min(jitter_min_, d);
+        jitter_max_ = std::max(jitter_max_, d);
+      }
+      jitter_sum_ += d;
+      ++jitter_count_;
+    }
+    last_frame_head_[0] = head.x;
+    last_frame_head_[1] = head.y;
+    last_frame_head_[2] = head.z;
+    last_frame_head_valid_ = true;
+  }
+
+  // Diagnostic: dump the exact skeleton the host hands the title, so the values
+  // feeding dance scoring (joints / vNormalToGravity / vFloorClipPlane) can be
+  // verified instead of guessed at. Gated behind xam_nui_log_skeleton_values
+  // (N = every N published frames; 0 = off). Logs the raw host floats, which
+  // ConvertSkeletonFrameToGuest copies verbatim into the guest frame.
+  void DumpSkeletonValues(const NuiSkeletonFrame& frame,
+                          uint32_t best_skeleton_index, uint32_t published) {
+    const int32_t interval = cvars::xam_nui_log_skeleton_values;
+    if (interval <= 0 || (published % static_cast<uint32_t>(interval)) != 0) {
+      return;
+    }
+    const auto& g = frame.normal_to_gravity;
+    const auto& f = frame.floor_clip_plane;
+    if (best_skeleton_index >= kNuiSkeletonCount) {
+      XELOGI(
+          "NUI-VALUES f#{}: NO TRACKED BODY | gravity=({:.3f},{:.3f},{:.3f},"
+          "{:.3f}) floor=({:.3f},{:.3f},{:.3f},{:.3f})",
+          published, g.x, g.y, g.z, g.w, f.x, f.y, f.z, f.w);
+      return;
+    }
+    const auto& s = frame.skeleton_data[best_skeleton_index];
+    const auto& head = s.skeleton_positions[3];  // HEAD
+    // Per-frame head jitter: distance the HEAD joint moved since the last dump
+    // interval. A still player should show only millimetre-scale raw SDK noise.
+    const float dx = head.x - last_dump_head_[0];
+    const float dy = head.y - last_dump_head_[1];
+    const float dz = head.z - last_dump_head_[2];
+    const float head_jitter = std::sqrt(dx * dx + dy * dy + dz * dz);
+    last_dump_head_[0] = head.x;
+    last_dump_head_[1] = head.y;
+    last_dump_head_[2] = head.z;
+
+    const double jit_avg = jitter_count_ ? jitter_sum_ / jitter_count_ : 0.0;
+    // grav_out = the up vector we actually hand the title (derived from the
+    // floor plane when the SDK leaves vNormalToGravity zero). tilt = angle of
+    // grav_out off straight up, i.e. the camera tilt the title now levels out.
+    float gl = std::sqrt(gravity_up_[0] * gravity_up_[0] +
+                         gravity_up_[1] * gravity_up_[1] +
+                         gravity_up_[2] * gravity_up_[2]);
+    const float ginv = gl > 1e-6f ? 1.0f / gl : 0.0f;
+    const float gox = gravity_up_[0] * ginv, goy = gravity_up_[1] * ginv,
+                goz = gravity_up_[2] * ginv;
+    const float tilt_deg =
+        gravity_up_valid_
+            ? std::acos(std::clamp(goy, -1.0f, 1.0f)) * 57.29578f
+            : 0.0f;
+    XELOGI(
+        "NUI-VALUES f#{}: id={} state={} center=({:.3f},{:.3f},{:.3f}) "
+        "sdk_grav=({:.3f},{:.3f},{:.3f},{:.3f}) grav_out=({:.3f},{:.3f},{:.3f}) "
+        "tilt={:.1f}deg floor=({:.3f},{:.3f},{:.3f},{:.3f}) head_dpos={:.4f}m "
+        "perframe_jitter[min={:.4f} avg={:.4f} max={:.4f}]m n={} quality={:08X}",
+        published, s.tracking_id, s.tracking_state, s.position.x, s.position.y,
+        s.position.z, g.x, g.y, g.z, g.w, gox, goy, goz, tilt_deg, f.x, f.y, f.z,
+        f.w, head_jitter, jitter_min_, jit_avg, jitter_max_, jitter_count_,
+        s.quality_flags);
+    jitter_sum_ = 0.0;
+    jitter_min_ = 0.0;
+    jitter_max_ = 0.0;
+    jitter_count_ = 0;
+    for (uint32_t j = 0; j < kNuiSkeletonPositionCount; ++j) {
+      const auto& p = s.skeleton_positions[j];
+      const int32_t st = s.skeleton_position_tracking_state[j];
+      XELOGI("NUI-VALUES   [{:>2}] {:<15} {} ({:+.3f},{:+.3f},{:+.3f})", j,
+             kNuiJointNames[j],
+             (st >= 0 && st < 3) ? kNuiJointStateNames[st] : "???", p.x, p.y,
+             p.z);
+    }
   }
 
   static void WriteGuestVector(X_NUI_VECTOR4& guest_vector,
@@ -2632,7 +2747,7 @@ class KinectV1SkeletonRuntime {
     guest_vector.w = host_vector.w;
   }
 
-  static void ConvertSkeletonFrameToGuest(
+  void ConvertSkeletonFrameToGuest(
       const NuiSkeletonFrame& host_frame, X_NUI_SKELETON_FRAME* guest_frame,
       uint32_t bound_tracking_id) {
     std::memset(guest_frame, 0, sizeof(*guest_frame));
@@ -2645,16 +2760,64 @@ class KinectV1SkeletonRuntime {
                      host_frame.normal_to_gravity);
 
     // vNormalToGravity is the "up" vector titles feed to NuiTransformMatrixLevel
-    // to level the skeleton against camera tilt. The Windows Kinect v1 SDK often
-    // leaves it zero; reporting a noisy floor-derived normal makes head-relative
-    // camera code over-correct, so use straight up unless the SDK supplies one.
+    // to level the skeleton against camera tilt before scoring hand/spine/head
+    // positions (XDK AtgNuiRelativeCoordinates). The Windows Kinect v1 SDK
+    // almost always leaves it zero. Handing the title a flat (0,1,0) when the
+    // camera is tilted makes NuiTransformMatrixLevel the identity, so the
+    // skeleton is never un-tilted and every pose is rotated by the camera tilt
+    // -> correctly performed dance moves score wrong. The Kinect floor clip
+    // plane normal IS the gravity-up direction in camera space, so derive
+    // vNormalToGravity from it (low-pass smoothed, last valid held across the
+    // frames where the SDK drops the floor plane). Titles average this anyway
+    // (update rate 0.95), so the small residual floor-normal noise is harmless.
     {
       const float gx = host_frame.normal_to_gravity.x;
       const float gy = host_frame.normal_to_gravity.y;
       const float gz = host_frame.normal_to_gravity.z;
       const bool gravity_zero = std::fabs(gx) < 1e-6f &&
                                 std::fabs(gy) < 1e-6f && std::fabs(gz) < 1e-6f;
-      if (gravity_zero) {
+      if (!gravity_zero) {
+        // SDK supplied a real gravity vector; trust it (already copied above).
+      } else if (cvars::xam_nui_gravity_from_floor) {
+        const float fx = host_frame.floor_clip_plane.x;
+        const float fy = host_frame.floor_clip_plane.y;
+        const float fz = host_frame.floor_clip_plane.z;
+        const float len = std::sqrt(fx * fx + fy * fy + fz * fz);
+        if (len > 1e-3f) {
+          // Fresh floor plane this frame: normalise and low-pass into the held
+          // up vector so the leveling rotation does not jitter frame to frame.
+          const float nx = fx / len, ny = fy / len, nz = fz / len;
+          if (!gravity_up_valid_) {
+            gravity_up_[0] = nx;
+            gravity_up_[1] = ny;
+            gravity_up_[2] = nz;
+            gravity_up_valid_ = true;
+          } else {
+            constexpr float kAlpha = 0.1f;  // host-side pre-smoothing
+            gravity_up_[0] += (nx - gravity_up_[0]) * kAlpha;
+            gravity_up_[1] += (ny - gravity_up_[1]) * kAlpha;
+            gravity_up_[2] += (nz - gravity_up_[2]) * kAlpha;
+          }
+        }
+        if (gravity_up_valid_) {
+          // Re-normalise (the lerp shortens the vector) and publish the held
+          // up vector even on frames where the SDK dropped the floor plane.
+          const float gl = std::sqrt(gravity_up_[0] * gravity_up_[0] +
+                                     gravity_up_[1] * gravity_up_[1] +
+                                     gravity_up_[2] * gravity_up_[2]);
+          const float inv = gl > 1e-6f ? 1.0f / gl : 0.0f;
+          guest_frame->normal_to_gravity.x = gravity_up_[0] * inv;
+          guest_frame->normal_to_gravity.y = gravity_up_[1] * inv;
+          guest_frame->normal_to_gravity.z = gravity_up_[2] * inv;
+          guest_frame->normal_to_gravity.w = 0.0f;
+        } else {
+          // No floor plane seen yet; flat up until the SDK reports one.
+          guest_frame->normal_to_gravity.x = 0.0f;
+          guest_frame->normal_to_gravity.y = 1.0f;
+          guest_frame->normal_to_gravity.z = 0.0f;
+          guest_frame->normal_to_gravity.w = 0.0f;
+        }
+      } else {
         guest_frame->normal_to_gravity.x = 0.0f;
         guest_frame->normal_to_gravity.y = 1.0f;
         guest_frame->normal_to_gravity.z = 0.0f;
@@ -2759,16 +2922,65 @@ class KinectV1SkeletonRuntime {
     poller_thread_ = std::thread([this]() {
       EnsureKinectComInitializedForCurrentThread();
       XELOGI("Kinect v1 skeleton background polling started");
+      // Per-second delivery-health summary, gated behind the same diagnostic
+      // cvar as the skeleton-value dump. Answers "is Xenia keeping up with the
+      // Kinect constantly?": frames/s should hold ~30 and the per-frame delivery
+      // period should stay near 33 ms. A high depth cost or a large period max
+      // means depth work on this thread is stalling skeleton delivery (the
+      // title then scores against a stale/bursty pose).
+      uint32_t health_iters = 0;
+      double health_depth_ms_sum = 0.0, health_depth_ms_max = 0.0;
+      double health_skel_ms_max = 0.0;
+      double health_period_ms_max = 0.0;
+      auto health_window_start = std::chrono::steady_clock::now();
+      auto prev_poll_start = health_window_start;
       while (poller_running_.load(std::memory_order_relaxed)) {
         const auto poll_start = std::chrono::steady_clock::now();
+        const double period_ms = std::chrono::duration<double, std::milli>(
+                                     poll_start - prev_poll_start)
+                                     .count();
+        prev_poll_start = poll_start;
         const bool skeleton_updated =
             PollSkeletonFrameOnce(kNuiSkeletonPollWaitMs);
+        const auto after_skel = std::chrono::steady_clock::now();
         const bool depth_updated = PollDepthFrameOnce(0);
         if (depth_updated) {
           PublishDepthToGuest();
         }
+        const auto after_depth = std::chrono::steady_clock::now();
         if (skeleton_updated || depth_updated) {
           SignalFrameEndEvent();
+        }
+        if (cvars::xam_nui_log_skeleton_values > 0) {
+          const double skel_ms = std::chrono::duration<double, std::milli>(
+                                     after_skel - poll_start)
+                                     .count();
+          const double depth_ms = std::chrono::duration<double, std::milli>(
+                                      after_depth - after_skel)
+                                      .count();
+          ++health_iters;
+          health_depth_ms_sum += depth_ms;
+          health_depth_ms_max = std::max(health_depth_ms_max, depth_ms);
+          health_skel_ms_max = std::max(health_skel_ms_max, skel_ms);
+          // Ignore the very first period (prev_poll_start seeded at startup).
+          if (health_iters > 1) {
+            health_period_ms_max = std::max(health_period_ms_max, period_ms);
+          }
+          const double window_ms = std::chrono::duration<double, std::milli>(
+                                       after_depth - health_window_start)
+                                       .count();
+          if (window_ms >= 1000.0) {
+            XELOGI(
+                "NUI-HEALTH: {} frames/s | depth avg={:.1f} max={:.1f}ms | "
+                "skel max={:.1f}ms | deliver-period max={:.1f}ms (ideal ~33)",
+                health_iters, health_depth_ms_sum / health_iters,
+                health_depth_ms_max, health_skel_ms_max, health_period_ms_max);
+            health_iters = 0;
+            health_depth_ms_sum = health_depth_ms_max = 0.0;
+            health_skel_ms_max = 0.0;
+            health_period_ms_max = 0.0;
+            health_window_start = after_depth;
+          }
         }
         const auto elapsed = std::chrono::steady_clock::now() - poll_start;
         // Poll at the SDK's native skeleton rate (~30 Hz). Throttling the poller
@@ -2959,6 +3171,23 @@ class KinectV1SkeletonRuntime {
   std::atomic<uint32_t> last_logged_host_player_index_ =
       std::numeric_limits<uint32_t>::max();
   X_NUI_SKELETON_FRAME latest_skeleton_frame_ = {};
+  // Last HEAD joint position seen by the skeleton-value diagnostic, for the
+  // per-frame jitter delta. Only touched on the skeleton poller thread.
+  float last_dump_head_[3] = {0.0f, 0.0f, 0.0f};
+  // Per-frame (not per-dump) HEAD-joint jitter accumulators, updated every
+  // tracked frame on the poller thread and summarised in each NUI-VALUES dump.
+  // The min over a window approximates the raw SDK noise floor (frames where
+  // the dancer is briefly still); the max is the fastest real movement.
+  float last_frame_head_[3] = {0.0f, 0.0f, 0.0f};
+  bool last_frame_head_valid_ = false;
+  double jitter_sum_ = 0.0;
+  double jitter_min_ = 0.0;
+  double jitter_max_ = 0.0;
+  uint32_t jitter_count_ = 0;
+  // Smoothed gravity-up vector derived from the floor clip plane normal, held
+  // across frames where the SDK drops the floor plane. Skeleton poller thread.
+  float gravity_up_[3] = {0.0f, 1.0f, 0.0f};
+  bool gravity_up_valid_ = false;
 };
 
 KinectV1SkeletonRuntime& GetKinectV1SkeletonRuntime() {

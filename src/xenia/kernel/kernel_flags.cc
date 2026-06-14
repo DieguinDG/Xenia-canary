@@ -77,6 +77,29 @@ DEFINE_bool(xam_nui_silhouette_segment, true,
             "affects the silhouette buffer, not skeleton tracking. Disable to "
             "feed the raw full-room depth.",
             "Kernel");
+DEFINE_int32(
+    xam_nui_log_skeleton_values, 0,
+    "Diagnostic: dump the full real-Kinect skeleton the host hands the title "
+    "every N published frames (0 = off, 30 ~= once per second). Logs the bound "
+    "body's tracking id/state, all 20 joints (index, per-joint tracking state, "
+    "x/y/z metres), the body centre, vNormalToGravity and vFloorClipPlane, plus "
+    "a per-frame head-joint jitter delta so raw SDK noise is visible. Use this "
+    "to verify the values feeding dance scoring (Just Dance / Dance Central) "
+    "rather than guessing at tracking instability.",
+    "Kernel");
+DEFINE_bool(
+    xam_nui_gravity_from_floor, true,
+    "Feed titles a real gravity-up vector (vNormalToGravity) derived from the "
+    "Kinect floor clip plane when the SDK leaves vNormalToGravity zero (it "
+    "almost always does). Xbox Kinect titles level the skeleton with "
+    "NuiTransformMatrixLevel(vNormalToGravity) before scoring hand/spine/head "
+    "positions (see the XDK AtgNuiRelativeCoordinates sample); handing them a "
+    "flat (0,1,0) when the camera is tilted leaves every pose rotated by the "
+    "camera tilt, so correctly performed moves score wrong. The floor normal is "
+    "low-pass smoothed and the last valid normal is held across frames where "
+    "the SDK drops the floor plane. Disable to fall back to a flat (0,1,0) up "
+    "vector.",
+    "Kernel");
 DEFINE_bool(xam_nui_drive_tracked_skeletons, false,
             "Drive the Windows Kinect v1 SDK body segmentation the same way "
             "the official Kinect SDK 'Segmentation' sample does: enable "
