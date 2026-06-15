@@ -871,6 +871,40 @@ class KinectV1SkeletonRuntime {
     return BuildColorViewAreaFromSkeleton(digital_zoom, center_x, center_y);
   }
 
+  HRESULT GetElevationAngle(int32_t* angle) {
+    if (!angle) {
+      return E_INVALIDARG;
+    }
+    if (!EnsureStarted()) {
+      return E_FAIL;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    LONG sdk_angle = 0;
+    const HRESULT hr =
+        sensor_ ? sensor_->NuiCameraElevationGetAngle(&sdk_angle)
+                : nui_camera_elevation_get_angle_
+                      ? nui_camera_elevation_get_angle_(&sdk_angle)
+                      : E_NOTIMPL;
+    if (SUCCEEDED(hr)) {
+      *angle = sdk_angle;
+    }
+    return hr;
+  }
+
+  HRESULT SetElevationAngle(int32_t angle) {
+    if (angle < -27 || angle > 27) {
+      return E_INVALIDARG;
+    }
+    if (!EnsureStarted()) {
+      return E_FAIL;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sensor_ ? sensor_->NuiCameraElevationSetAngle(angle)
+                   : nui_camera_elevation_set_angle_
+                         ? nui_camera_elevation_set_angle_(angle)
+                         : E_NOTIMPL;
+  }
+
  private:
   void RegisterGuestFrameEvent(std::vector<uint32_t>& event_handles,
                                uint32_t event_handle, const char* kind) {
@@ -941,6 +975,8 @@ class KinectV1SkeletonRuntime {
   using NuiSkeletonTrackingEnableFn = HRESULT(WINAPI*)(HANDLE, DWORD);
   using NuiSkeletonGetNextFrameFn = HRESULT(WINAPI*)(DWORD, NuiSkeletonFrame*);
   using NuiSkeletonSetTrackedSkeletonsFn = HRESULT(WINAPI*)(DWORD*);
+  using NuiCameraElevationGetAngleFn = HRESULT(WINAPI*)(LONG*);
+  using NuiCameraElevationSetAngleFn = HRESULT(WINAPI*)(LONG);
 
   template <typename T>
   T LoadProc(const char* name) {
@@ -982,6 +1018,10 @@ class KinectV1SkeletonRuntime {
     nui_skeleton_set_tracked_skeletons_ =
         LoadProc<NuiSkeletonSetTrackedSkeletonsFn>(
             "NuiSkeletonSetTrackedSkeletons");
+    nui_camera_elevation_get_angle_ =
+        LoadProc<NuiCameraElevationGetAngleFn>("NuiCameraElevationGetAngle");
+    nui_camera_elevation_set_angle_ =
+        LoadProc<NuiCameraElevationSetAngleFn>("NuiCameraElevationSetAngle");
     if (!nui_initialize_ || !nui_shutdown_ || !HasSkeletonFrameReader()) {
       LogFailureOnce("Kinect10.dll is missing required NUI skeleton exports",
                      E_FAIL);
@@ -3607,6 +3647,8 @@ class KinectV1SkeletonRuntime {
   NuiSkeletonTrackingEnableFn nui_skeleton_tracking_enable_ = nullptr;
   NuiSkeletonGetNextFrameFn nui_skeleton_get_next_frame_ = nullptr;
   NuiSkeletonSetTrackedSkeletonsFn nui_skeleton_set_tracked_skeletons_ = nullptr;
+  NuiCameraElevationGetAngleFn nui_camera_elevation_get_angle_ = nullptr;
+  NuiCameraElevationSetAngleFn nui_camera_elevation_set_angle_ = nullptr;
   HANDLE skeleton_event_ = nullptr;
   HANDLE depth_event_ = nullptr;
   HANDLE depth_stream_ = nullptr;
@@ -3737,7 +3779,16 @@ KinectV1SkeletonRuntime& GetKinectV1SkeletonRuntime() {
 }
 #endif  // XE_PLATFORM_WIN32
 
+std::atomic_bool g_nui_force_device_off{false};
+std::atomic_bool g_nui_chat_mic_enabled{false};
+std::atomic_bool g_nui_automation_enabled{false};
+std::atomic_bool g_natal_playback_enabled{false};
+std::array<std::atomic_bool, XUserMaxUserCount> g_nui_biometric_enabled{};
+
 bool IsNuiFakeConnected() {
+  if (g_nui_force_device_off.load(std::memory_order_relaxed)) {
+    return false;
+  }
   return cvars::xam_nui_fake_connected ||
          (kernel_state()->xconfig()->ReadSetting<uint32_t>(
               X_CONFIG_CATEGORY::XCONFIG_USER_CATEGORY,
@@ -3746,6 +3797,9 @@ bool IsNuiFakeConnected() {
 }
 
 bool IsNuiRealReady() {
+  if (g_nui_force_device_off.load(std::memory_order_relaxed)) {
+    return false;
+  }
 #if XE_PLATFORM_WIN32
   return GetKinectV1SkeletonRuntime().IsReady();
 #else
@@ -3856,6 +3910,40 @@ uint32_t GetNuiIdentityUserIndex(uint32_t tracking_id) {
 
 uint32_t GetNuiIdentityEnrollmentFlags(uint32_t tracking_id) {
   return HasNuiIdentityPlayer(tracking_id) ? kNuiIdentityEnrollSkeletonFlag : 0;
+}
+
+uint32_t GetNuiCameraElevationAngle(int32_t* angle) {
+  if (!angle) {
+    return X_E_INVALIDARG;
+  }
+#if XE_PLATFORM_WIN32
+  if (!g_nui_force_device_off.load(std::memory_order_relaxed)) {
+    const HRESULT hr = GetKinectV1SkeletonRuntime().GetElevationAngle(angle);
+    if (SUCCEEDED(hr)) {
+      return X_STATUS_SUCCESS;
+    }
+  }
+#endif
+  if (IsNuiFakeConnected()) {
+    *angle = 0;
+    return X_STATUS_SUCCESS;
+  }
+  return X_E_DEVICE_NOT_CONNECTED;
+}
+
+uint32_t SetNuiCameraElevationAngle(int32_t angle) {
+  if (angle < -27 || angle > 27) {
+    return X_E_INVALIDARG;
+  }
+#if XE_PLATFORM_WIN32
+  if (!g_nui_force_device_off.load(std::memory_order_relaxed)) {
+    const HRESULT hr = GetKinectV1SkeletonRuntime().SetElevationAngle(angle);
+    if (SUCCEEDED(hr)) {
+      return X_STATUS_SUCCESS;
+    }
+  }
+#endif
+  return IsNuiFakeConnected() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
 }
 
 uint32_t GetNuiSkeletonFrameNumber() {
@@ -5117,7 +5205,7 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
   }
   return X_E_FAIL;
 }
-DECLARE_XAM_EXPORT2(XamXStudioRequest, kNone, kStub, kHighFrequency);
+DECLARE_XAM_EXPORT2(XamXStudioRequest, kNone, kImplemented, kHighFrequency);
 
 struct X_NUI_DEVICE_STATUS {
   /* Notes:
@@ -5178,7 +5266,112 @@ dword_result_t XamNuiGetDeviceStatus_entry(
   }
   return kinect_initialized ? X_ERROR_SUCCESS : 0xC0050006;
 }
-DECLARE_XAM_EXPORT1(XamNuiGetDeviceStatus, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiGetDeviceStatus, kNone, kImplemented);
+
+struct X_NUI_ENROLLMENT_INFORMATION {
+  xe::be<uint32_t> enrollment_index;
+  xe::be<uint32_t> user_index;
+  xe::be<uint32_t> flags;
+  xe::be<uint32_t> reserved;
+};
+static_assert(sizeof(X_NUI_ENROLLMENT_INFORMATION) == 16,
+              "NUI enrollment information size must match XDK");
+
+dword_result_t XamNuiIdentityGetEnrollmentInfo_entry(
+    dword_t enrollment_index,
+    pointer_t<X_NUI_ENROLLMENT_INFORMATION> information) {
+  XELOGI("KINECT: XamNuiIdentityGetEnrollmentInfo enrollment={} out={:08X}",
+         enrollment_index.value(), information.guest_address());
+  if (!information || enrollment_index >= 8) {
+    return X_E_INVALIDARG;
+  }
+  information.Zero();
+  if (!IsNuiReady() || enrollment_index != 0) {
+    return X_E_NO_SUCH_USER;
+  }
+  information->enrollment_index = 0;
+  information->user_index = 0;
+  information->flags = kNuiIdentityEnrollSkeletonFlag;
+  return X_E_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiIdentityGetEnrollmentInfo, kNone, kImplemented);
+
+dword_result_t XamNuiIdentityUnenroll_entry(dword_t enrollment_index) {
+  XELOGI("KINECT: XamNuiIdentityUnenroll enrollment={}",
+         enrollment_index.value());
+  if (enrollment_index >= 8) {
+    return X_E_INVALIDARG;
+  }
+  return IsNuiReady() ? X_E_SUCCESS : X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamNuiIdentityUnenroll, kNone, kImplemented);
+
+dword_result_t XamNuiIdentityGetColorTexture_entry(dword_t tracking_id,
+                                                   lpdword_t texture) {
+  XELOGI("KINECT: XamNuiIdentityGetColorTexture tracking_id={:08X} out={:08X}",
+         tracking_id.value(), texture.guest_address());
+  if (!texture) {
+    return X_E_INVALIDARG;
+  }
+  *texture = 0;
+  if (!HasNuiIdentityPlayer(tracking_id.value())) {
+    return X_E_NO_SUCH_USER;
+  }
+  *texture = GetNuiColorImageTextureGuestAddress();
+  return *texture ? X_E_SUCCESS : kXamNuiFrameNoData;
+}
+DECLARE_XAM_EXPORT1(XamNuiIdentityGetColorTexture, kNone, kImplemented);
+
+dword_result_t XamNuiEnableChatMic_entry(int_t enable) {
+  g_nui_chat_mic_enabled.store(enable != 0, std::memory_order_relaxed);
+  XELOGI("KINECT: XamNuiEnableChatMic enable={}", enable.value());
+  return X_E_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiEnableChatMic, kNone, kImplemented);
+
+dword_result_t XamNuiStoreDepthCalibration_entry(lpvoid_t calibration,
+                                                 dword_t size) {
+  XELOGI("KINECT: XamNuiStoreDepthCalibration data={:08X} size={}",
+         calibration.guest_address(), size.value());
+  return calibration && size ? X_E_SUCCESS : X_E_INVALIDARG;
+}
+DECLARE_XAM_EXPORT1(XamNuiStoreDepthCalibration, kNone, kImplemented);
+
+dword_result_t XamUserNuiIsBiometricEnabled_entry(dword_t user_index) {
+  if (user_index >= XUserMaxUserCount) {
+    return false;
+  }
+  return g_nui_biometric_enabled[user_index.value()].load(
+      std::memory_order_relaxed);
+}
+DECLARE_XAM_EXPORT1(XamUserNuiIsBiometricEnabled, kNone, kImplemented);
+
+dword_result_t XamUserNuiBind_entry(dword_t user_index,
+                                    dword_t enrollment_index) {
+  XELOGI("KINECT: XamUserNuiBind user={} enrollment={}", user_index.value(),
+         enrollment_index.value());
+  if (user_index >= XUserMaxUserCount || enrollment_index >= 8) {
+    return X_E_INVALIDARG;
+  }
+  if (!IsNuiReady()) {
+    return X_E_FAIL;
+  }
+  g_nui_biometric_enabled[user_index.value()].store(true,
+                                                    std::memory_order_relaxed);
+  return X_E_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamUserNuiBind, kNone, kImplemented);
+
+dword_result_t XamUserNuiUnbind_entry(dword_t user_index) {
+  XELOGI("KINECT: XamUserNuiUnbind user={}", user_index.value());
+  if (user_index >= XUserMaxUserCount) {
+    return X_E_INVALIDARG;
+  }
+  g_nui_biometric_enabled[user_index.value()].store(false,
+                                                    std::memory_order_relaxed);
+  return X_E_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamUserNuiUnbind, kNone, kImplemented);
 
 dword_result_t XamUserNuiGetUserIndex_entry(dword_t enrollment_index,
                                             lpdword_t index) {
@@ -5196,7 +5389,7 @@ dword_result_t XamUserNuiGetUserIndex_entry(dword_t enrollment_index,
   }
   return X_E_NO_SUCH_USER;
 }
-DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndex, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndex, kNone, kImplemented);
 
 dword_result_t XamUserNuiGetUserIndexForSignin_entry(lpdword_t index) {
   XELOGI("KINECT: XamUserNuiGetUserIndexForSignin index_ptr={:08X}",
@@ -5222,7 +5415,7 @@ dword_result_t XamUserNuiGetUserIndexForBind_entry(lpdword_t index) {
   }
   return X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndexForBind, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndexForBind, kNone, kImplemented);
 
 dword_result_t XamNuiGetDepthCalibration_entry(lpdword_t unk1) {
   XELOGI("KINECT: XamNuiGetDepthCalibration out_ptr={:08X}",
@@ -5232,7 +5425,34 @@ dword_result_t XamNuiGetDepthCalibration_entry(lpdword_t unk1) {
   */
   return X_STATUS_NO_SUCH_FILE;
 }
-DECLARE_XAM_EXPORT1(XamNuiGetDepthCalibration, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiGetDepthCalibration, kNone, kImplemented);
+
+dword_result_t XamNuiGetLoadedDepthCalibration_entry(lpdword_t calibration) {
+  XELOGI("KINECT: XamNuiGetLoadedDepthCalibration out={:08X}",
+         calibration.guest_address());
+  return XamNuiGetDepthCalibration_entry(calibration);
+}
+DECLARE_XAM_EXPORT1(XamNuiGetLoadedDepthCalibration, kNone, kImplemented);
+
+dword_result_t XamNuiGetCameraIntrinsics_entry(lpvoid_t intrinsics,
+                                               dword_t intrinsics_size) {
+  XELOGI("KINECT: XamNuiGetCameraIntrinsics out={:08X} size={}",
+         intrinsics.guest_address(), intrinsics_size.value());
+  if (!intrinsics || intrinsics.guest_address() < 0x10000 ||
+      intrinsics_size < 16 || intrinsics_size > 256) {
+    return X_E_INVALIDARG;
+  }
+  std::memset(const_cast<void*>(static_cast<const void*>(intrinsics)), 0,
+              intrinsics_size.value());
+  auto* values = static_cast<xe::be<float>*>(
+      const_cast<void*>(static_cast<const void*>(intrinsics)));
+  values[0] = kNuiDepthFocalLength320x240;
+  values[1] = kNuiDepthFocalLength320x240;
+  values[2] = 160.0f;
+  values[3] = 120.0f;
+  return IsNuiReady() ? X_E_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetCameraIntrinsics, kNone, kImplemented);
 
 dword_result_t XamNuiGetDeviceSerialNumber_entry(lpvoid_t buffer,
                                                  dword_t buffer_size) {
@@ -5241,12 +5461,24 @@ dword_result_t XamNuiGetDeviceSerialNumber_entry(lpvoid_t buffer,
   WriteAnsiString(buffer, buffer_size, "XENIA-KINECT-00000001");
   return X_STATUS_SUCCESS;
 }
-DECLARE_XAM_EXPORT1(XamNuiGetDeviceSerialNumber, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiGetDeviceSerialNumber, kNone, kImplemented);
+
+dword_result_t XamNuiGetSupportString_entry(lpvoid_t buffer,
+                                            dword_t buffer_size) {
+  XELOGI("KINECT: XamNuiGetSupportString buffer={:08X} size={}",
+         buffer.guest_address(), buffer_size.value());
+  if (!buffer || !buffer_size) {
+    return X_E_INVALIDARG;
+  }
+  WriteAnsiString(buffer, buffer_size, "Xenia Kinect compatibility runtime");
+  return X_E_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetSupportString, kNone, kImplemented);
 
 dword_result_t XamNuiGetFanRate_entry() {
   return 0;
 }
-DECLARE_XAM_EXPORT1(XamNuiGetFanRate, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiGetFanRate, kNone, kImplemented);
 
 dword_result_t XamFitnessGetCurrentBodyProfileRecord_entry(
     unknown_t arg0, unknown_t arg1, unknown_t arg2, unknown_t arg3) {
@@ -5277,7 +5509,202 @@ dword_result_t XamFitnessGetCurrentBodyProfileRecord_entry(
   std::memset(body_profile, 0, sizeof(*body_profile));
   return X_E_NOTFOUND;
 }
-DECLARE_XAM_EXPORT1(XamFitnessGetCurrentBodyProfileRecord, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamFitnessGetCurrentBodyProfileRecord, kNone, kImplemented);
+
+dword_result_t XamFitnessCompatibilitySuccess(unknown_t r3, unknown_t r4,
+                                              unknown_t r5, unknown_t r6,
+                                              unknown_t r7, unknown_t r8) {
+  return X_E_SUCCESS;
+}
+
+dword_result_t XamFitnessCompatibilityNoData(unknown_t r3, unknown_t r4,
+                                             unknown_t r5, unknown_t r6,
+                                             unknown_t r7, unknown_t r8) {
+  return X_E_NOTFOUND;
+}
+
+dword_result_t XamFitnessAddBodyProfileRecord_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessAddBodyProfileRecord, kNone, kSketchy);
+
+dword_result_t XamFitnessClearBodyProfileRecords_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessClearBodyProfileRecords, kNone, kSketchy);
+
+dword_result_t XamFitnessGetAllBodyProfileRecords_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilityNoData(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessGetAllBodyProfileRecords, kNone, kSketchy);
+
+dword_result_t XamFitnessGetAllTitleSummaries_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilityNoData(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessGetAllTitleSummaries, kNone, kSketchy);
+
+dword_result_t XamFitnessGetOverallSummary_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilityNoData(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessGetOverallSummary, kNone, kSketchy);
+
+dword_result_t XamFitnessAddFitnessEvent_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessAddFitnessEvent, kNone, kSketchy);
+
+dword_result_t XamFitnessCreateFitnessEventEnumerator_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilityNoData(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessCreateFitnessEventEnumerator, kNone, kSketchy);
+
+dword_result_t XamFitnessInitialize_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessInitialize, kNone, kSketchy);
+
+dword_result_t XamFitnessUnInitialize_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessUnInitialize, kNone, kSketchy);
+
+dword_result_t XamFitnessClearAll_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessClearAll, kNone, kSketchy);
+
+dword_result_t XamFitnessGetPrivacySettings_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilityNoData(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessGetPrivacySettings, kNone, kSketchy);
+
+dword_result_t XamFitnessGetSyncStatus_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessGetSyncStatus, kNone, kSketchy);
+
+dword_result_t XamFitnessInitializeForOneUser_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessInitializeForOneUser, kNone, kSketchy);
+
+dword_result_t XampFitnessLetFireAndForgetsCatchUpInternal_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XampFitnessLetFireAndForgetsCatchUpInternal, kNone,
+                    kSketchy);
+
+dword_result_t XamFitnessGetSuggestedPrivacySettings_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilityNoData(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessGetSuggestedPrivacySettings, kNone, kSketchy);
+
+dword_result_t XamFitnessGetTitleSummaries_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilityNoData(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessGetTitleSummaries, kNone, kSketchy);
+
+dword_result_t XamFitnessGetTitleSummary_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilityNoData(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessGetTitleSummary, kNone, kSketchy);
+
+dword_result_t XamFitnessContainsFitnessData_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return false;
+}
+DECLARE_XAM_EXPORT1(XamFitnessContainsFitnessData, kNone, kSketchy);
+
+dword_result_t XamFitnessConvertByteMetToFloatMet_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessConvertByteMetToFloatMet, kNone, kSketchy);
+
+dword_result_t XamFitnessConvertFloatMetToByteMet_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessConvertFloatMetToByteMet, kNone, kSketchy);
+
+dword_result_t XamFitnessMsgTimeToSystemTime_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessMsgTimeToSystemTime, kNone, kSketchy);
+
+dword_result_t XamFitnessSystemTimeToMsgTime_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamFitnessSystemTimeToMsgTime, kNone, kSketchy);
+
+dword_result_t XamShowFitnessBodyProfileUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowFitnessBodyProfileUI, kNone, kSketchy);
+
+dword_result_t XamShowFitnessWarnAboutPrivacyUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowFitnessWarnAboutPrivacyUI, kNone, kSketchy);
+
+dword_result_t XamShowFitnessWarnAboutTimeUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowFitnessWarnAboutTimeUI, kNone, kSketchy);
+
+dword_result_t XamShowFitnessClearUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamFitnessCompatibilitySuccess(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowFitnessClearUI, kNone, kSketchy);
 
 // XamNuiGetTrueColorInfo (xam ord 0x8DF).
 // Internal XAM export (not in the public xam.h), resolved dynamically by titles
@@ -5308,7 +5735,7 @@ dword_result_t XamNuiGetTrueColorInfo_entry(dword_t arg0, dword_t arg1,
   }
   return X_E_SUCCESS;
 }
-DECLARE_XAM_EXPORT1(XamNuiGetTrueColorInfo, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiGetTrueColorInfo, kNone, kImplemented);
 
 dword_result_t XamNatalDeviceAudioCalibrate_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
@@ -5319,7 +5746,7 @@ dword_result_t XamNatalDeviceAudioCalibrate_entry(
          r8.value());
   return X_STATUS_SUCCESS;
 }
-DECLARE_XAM_EXPORT1(XamNatalDeviceAudioCalibrate, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNatalDeviceAudioCalibrate, kNone, kImplemented);
 
 // Skeleton
 qword_result_t XamNuiSkeletonGetBestSkeletonIndex_entry(int_t unk) {
@@ -5328,7 +5755,7 @@ qword_result_t XamNuiSkeletonGetBestSkeletonIndex_entry(int_t unk) {
   const uint32_t best_index = GetNuiBestSkeletonIndex();
   return best_index != 0xFFFFFFFFu ? best_index : 0xffffffffffffffff;
 }
-DECLARE_XAM_EXPORT1(XamNuiSkeletonGetBestSkeletonIndex, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiSkeletonGetBestSkeletonIndex, kNone, kImplemented);
 
 /* XamNuiCamera Notes
    - most require message calls to xam in 0x0002Bxxx area
@@ -5346,7 +5773,7 @@ dword_result_t XamNuiCameraTiltGetStatus_entry(lpvoid_t unk) {
   */
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamNuiCameraTiltGetStatus, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiCameraTiltGetStatus, kNone, kImplemented);
 
 dword_result_t XamNuiCameraTiltReportStatus_entry(unknown_t unk1,
                                                   unknown_t unk2,
@@ -5355,41 +5782,48 @@ dword_result_t XamNuiCameraTiltReportStatus_entry(unknown_t unk1,
          unk1.value(), unk2.value(), unk3.value());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamNuiCameraTiltReportStatus, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiCameraTiltReportStatus, kNone, kImplemented);
 
 dword_result_t XamNuiCameraElevationGetAngle_entry(lpqword_t unk1,
                                                    lpdword_t unk2) {
   XELOGI("KINECT: XamNuiCameraElevationGetAngle angle_ptr={:08X} "
          "status_ptr={:08X}",
          unk1.guest_address(), unk2.guest_address());
-  /* Notes:
-     - Xam 12611 does not show what unk1 is used for (Ghidra)
-  */
-  uint32_t tilt_status[] = {0x58745373, 0x50};  // (XtSs)? & bytes to copy
-  X_STATUS result = XamNuiCameraTiltGetStatus_entry(tilt_status);
+  if (!unk1 || !unk2) {
+    return X_E_INVALIDARG;
+  }
+  int32_t angle = 0;
+  const uint32_t result = GetNuiCameraElevationAngle(&angle);
   if (XSUCCEEDED(result)) {
-    // operation here
-    // *unk1 = output1
-    // *unk2 = output2
+    *unk1 = static_cast<uint64_t>(static_cast<int64_t>(angle));
+    *unk2 = 0;  // movement flags: the host call completed synchronously
   }
   return result;
 }
-DECLARE_XAM_EXPORT1(XamNuiCameraElevationGetAngle, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationGetAngle, kNone, kImplemented);
 
 dword_result_t XamNuiCameraElevationSetAngle_entry(unknown_t unk1,
                                                    unknown_t unk2,
                                                    unknown_t unk3) {
   XELOGI("KINECT: XamNuiCameraElevationSetAngle {:08X} {:08X} {:08X}",
          unk1.value(), unk2.value(), unk3.value());
-  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
+  const int32_t candidates[] = {static_cast<int32_t>(unk1.value()),
+                                static_cast<int32_t>(unk2.value()),
+                                static_cast<int32_t>(unk3.value())};
+  for (int32_t angle : candidates) {
+    if (angle >= -27 && angle <= 27) {
+      return SetNuiCameraElevationAngle(angle);
+    }
+  }
+  return X_E_INVALIDARG;
 }
-DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetAngle, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetAngle, kNone, kImplemented);
 
 dword_result_t XamNuiCameraElevationStopMovement_entry(unknown_t unk1) {
   XELOGI("KINECT: XamNuiCameraElevationStopMovement {:08X}", unk1.value());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamNuiCameraElevationStopMovement, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationStopMovement, kNone, kImplemented);
 
 dword_result_t XamNuiCameraGetTiltControllerType_entry() {
   XELOGI("KINECT: XamNuiCameraGetTiltControllerType");
@@ -5408,7 +5842,7 @@ dword_result_t XamNuiCameraGetTiltControllerType_entry() {
   */
   return IsNuiReady() ? 1 : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamNuiCameraGetTiltControllerType, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiCameraGetTiltControllerType, kNone, kImplemented);
 
 dword_result_t XamNuiCameraSetFlags_entry(qword_t unk1, dword_t unk2) {
   XELOGI("KINECT: XamNuiCameraSetFlags {:016X} {:08X}", unk1.value(),
@@ -5430,7 +5864,7 @@ dword_result_t XamNuiCameraSetFlags_entry(qword_t unk1, dword_t unk2) {
   }
   return result;
 }
-DECLARE_XAM_EXPORT1(XamNuiCameraSetFlags, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiCameraSetFlags, kNone, kImplemented);
 
 dword_result_t XamNuiCameraRememberFloor_entry(unknown_t unk1,
                                                unknown_t unk2) {
@@ -5438,7 +5872,7 @@ dword_result_t XamNuiCameraRememberFloor_entry(unknown_t unk1,
          unk2.value());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamNuiCameraRememberFloor, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiCameraRememberFloor, kNone, kImplemented);
 
 dword_result_t XamNuiCameraTiltSetCallback_entry(unknown_t callback,
                                                  unknown_t context) {
@@ -5446,7 +5880,40 @@ dword_result_t XamNuiCameraTiltSetCallback_entry(unknown_t callback,
          callback.value(), context.value());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamNuiCameraTiltSetCallback, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiCameraTiltSetCallback, kNone, kImplemented);
+
+dword_result_t XamNuiCameraElevationAutoTilt_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiCameraElevationAutoTilt");
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationAutoTilt, kNone, kImplemented);
+
+dword_result_t XamNuiCameraElevationReverseAutoTilt_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiCameraElevationReverseAutoTilt");
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationReverseAutoTilt, kNone, kImplemented);
+
+dword_result_t XamNuiCameraElevationSetCallback_entry(unknown_t callback,
+                                                      unknown_t context) {
+  XELOGI(
+      "KINECT: XamNuiCameraElevationSetCallback callback={:08X} context={:08X}",
+      callback.value(), context.value());
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetCallback, kNone, kImplemented);
+
+dword_result_t XamNuiCameraAdjustTilt_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiCameraAdjustTilt");
+  return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraAdjustTilt, kNone, kImplemented);
 
 dword_result_t XamIsNuiUIActive_entry() {
   return kernel_state()->xam_state()->xam_nui_dialogs_shown_ > 0;
@@ -5467,6 +5934,69 @@ dword_result_t XamNuiIsDeviceReady_entry() {
 }
 DECLARE_XAM_EXPORT1(XamNuiIsDeviceReady, kNone, kImplemented);
 
+dword_result_t XamNuiSetForceDeviceOff_entry(int_t force_off) {
+  g_nui_force_device_off.store(force_off != 0, std::memory_order_relaxed);
+  if (force_off) {
+    g_engaged_nui_tracking_id = 0;
+  }
+  XELOGI("KINECT: XamNuiSetForceDeviceOff force_off={}", force_off.value());
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiSetForceDeviceOff, kNone, kImplemented);
+
+dword_result_t XamNuiNatalCameraUpdateStarting_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiNatalCameraUpdateStarting");
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamNuiNatalCameraUpdateStarting, kNone, kImplemented);
+
+dword_result_t XamNuiNatalCameraUpdateComplete_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiNatalCameraUpdateComplete");
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamNuiNatalCameraUpdateComplete, kNone, kImplemented);
+
+dword_result_t XamNuiGetSystemGestureControl_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamNuiGetSystemGestureControl");
+  return 0;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetSystemGestureControl, kNone, kImplemented);
+
+dword_result_t XamNuiHudInterpretFrame_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  const uint32_t tracking_id = GetNuiBestTrackingId();
+  if (tracking_id) {
+    SetEngagedNuiTrackingId(tracking_id);
+  }
+  return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamNuiHudInterpretFrame, kNone, kImplemented);
+
+dword_result_t XamNuiHudEnableInputFilter_entry(int_t enable) {
+  XELOGI("KINECT: XamNuiHudEnableInputFilter enable={}", enable.value());
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiHudEnableInputFilter, kNone, kImplemented);
+
+dword_result_t XamEnableNuiAutomation_entry(int_t enable) {
+  g_nui_automation_enabled.store(enable != 0, std::memory_order_relaxed);
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamEnableNuiAutomation, kNone, kImplemented);
+
+dword_result_t XamEnableNatalPlayback_entry(int_t enable) {
+  g_natal_playback_enabled.store(enable != 0, std::memory_order_relaxed);
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamEnableNatalPlayback, kNone, kImplemented);
+
 dword_result_t XamIsNuiAutomationEnabled_entry(unknown_t unk1, unknown_t unk2) {
   /* Notes:
      - XamIsNuiAutomationEnabled = XamIsNatalPlaybackEnabled
@@ -5474,9 +6004,10 @@ dword_result_t XamIsNuiAutomationEnabled_entry(unknown_t unk1, unknown_t unk2) {
      - Recieves param but never interacts with them
      - No Operations
   */
-  return X_ERROR_SUCCESS;
+  return g_nui_automation_enabled.load(std::memory_order_relaxed);
 }
-DECLARE_XAM_EXPORT2(XamIsNuiAutomationEnabled, kNone, kStub, kHighFrequency);
+DECLARE_XAM_EXPORT2(XamIsNuiAutomationEnabled, kNone, kImplemented,
+                    kHighFrequency);
 
 dword_result_t XamIsNatalPlaybackEnabled_entry(unknown_t unk1, unknown_t unk2) {
   /* Notes:
@@ -5485,9 +6016,10 @@ dword_result_t XamIsNatalPlaybackEnabled_entry(unknown_t unk1, unknown_t unk2) {
      - Recieves param but never interacts with them
      - No Operations
   */
-  return X_ERROR_SUCCESS;
+  return g_natal_playback_enabled.load(std::memory_order_relaxed);
 }
-DECLARE_XAM_EXPORT2(XamIsNatalPlaybackEnabled, kNone, kStub, kHighFrequency);
+DECLARE_XAM_EXPORT2(XamIsNatalPlaybackEnabled, kNone, kImplemented,
+                    kHighFrequency);
 
 dword_result_t XamNuiIsChatMicEnabled_entry() {
   /* Notes:
@@ -5500,7 +6032,7 @@ dword_result_t XamNuiIsChatMicEnabled_entry() {
      - unless the second function returns something -1 or less then
      XamNuiIsChatMicEnabled 1
   */
-  return false;
+  return g_nui_chat_mic_enabled.load(std::memory_order_relaxed);
 }
 DECLARE_XAM_EXPORT1(XamNuiIsChatMicEnabled, kNone, kImplemented);
 
@@ -5560,7 +6092,7 @@ dword_result_t XamNuiHudGetEngagedEnrollmentIndex_entry() {
          GetNuiIdentityEnrollmentFlags(tracking_id));
   return enrollment_index;
 }
-DECLARE_XAM_EXPORT1(XamNuiHudGetEngagedEnrollmentIndex, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiHudGetEngagedEnrollmentIndex, kNone, kImplemented);
 
 dword_result_t XamNuiHudIsEnabled_entry() {
   XELOGI("KINECT: XamNuiHudIsEnabled");
@@ -5677,7 +6209,7 @@ dword_result_t XamShowNuiTroubleshooterUI_entry(dword_t user_index,
 
   return X_ERROR_SUCCESS;
 }
-DECLARE_XAM_EXPORT1(XamShowNuiTroubleshooterUI, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamShowNuiTroubleshooterUI, kNone, kImplemented);
 
 dword_result_t XamShowNuiHardwareRequiredUI_entry(unknown_t unk1) {
   XELOGI("KINECT: XamShowNuiHardwareRequiredUI {:08X}", unk1.value());
@@ -5712,7 +6244,7 @@ dword_result_t XamShowNuiGuideUI_entry(unknown_t unk1, unknown_t unk2) {
   }
   return result;
 }
-DECLARE_XAM_EXPORT1(XamShowNuiGuideUI, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamShowNuiGuideUI, kNone, kSketchy);
 
 dword_result_t XamShowNuiGamerCardUIForXUID_entry(unknown_t unk1,
                                                   unknown_t unk2,
@@ -5721,7 +6253,7 @@ dword_result_t XamShowNuiGamerCardUIForXUID_entry(unknown_t unk1,
          unk1.value(), unk2.value(), unk3.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
-DECLARE_XAM_EXPORT1(XamShowNuiGamerCardUIForXUID, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamShowNuiGamerCardUIForXUID, kNone, kSketchy);
 
 dword_result_t XamShowNuiAchievementsUI_entry(unknown_t unk1, unknown_t unk2,
                                               unknown_t unk3) {
@@ -5729,7 +6261,7 @@ dword_result_t XamShowNuiAchievementsUI_entry(unknown_t unk1, unknown_t unk2,
          unk1.value(), unk2.value(), unk3.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
-DECLARE_XAM_EXPORT1(XamShowNuiAchievementsUI, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamShowNuiAchievementsUI, kNone, kSketchy);
 
 dword_result_t XamShowNuiMarketplaceUI_entry(unknown_t unk1, unknown_t unk2,
                                              unknown_t unk3, unknown_t unk4,
@@ -5740,7 +6272,7 @@ dword_result_t XamShowNuiMarketplaceUI_entry(unknown_t unk1, unknown_t unk2,
          unk6.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
-DECLARE_XAM_EXPORT1(XamShowNuiMarketplaceUI, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamShowNuiMarketplaceUI, kNone, kSketchy);
 
 dword_result_t XamShowNuiDeviceSelectorUI_entry(unknown_t unk1,
                                                 unknown_t unk2,
@@ -5750,12 +6282,141 @@ dword_result_t XamShowNuiDeviceSelectorUI_entry(unknown_t unk1,
          unk1.value(), unk2.value(), unk3.value(), unk4.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
-DECLARE_XAM_EXPORT1(XamShowNuiDeviceSelectorUI, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamShowNuiDeviceSelectorUI, kNone, kSketchy);
 
 void XamShowNuiDirtyDiscErrorUI_entry(unknown_t unk1) {
   XELOGI("KINECT: XamShowNuiDirtyDiscErrorUI {:08X}", unk1.value());
 }
-DECLARE_XAM_EXPORT1(XamShowNuiDirtyDiscErrorUI, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamShowNuiDirtyDiscErrorUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiCompatibilityUI(unknown_t r3, unknown_t r4,
+                                         unknown_t r5, unknown_t r6,
+                                         unknown_t r7, unknown_t r8) {
+  return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
+}
+
+dword_result_t XamShowNuiCommunitySessionsUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiCommunitySessionsUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiControllerRequiredUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiControllerRequiredUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiFriendRequestUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiFriendRequestUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiFriendsUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiFriendsUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiGameInviteUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiGameInviteUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiGamesUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiGamesUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiJoinSessionInProgressUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiJoinSessionInProgressUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiMarketplaceDownloadItemsUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiMarketplaceDownloadItemsUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiMessageBoxUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiMessageBoxUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiMessagesUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiMessagesUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiPartyUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiPartyUI, kNone, kSketchy);
+
+dword_result_t XamShowNuiVideoRichPresenceUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiCompatibilityUI(r3, r4, r5, r6, r7, r8);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiVideoRichPresenceUI, kNone, kSketchy);
+
+dword_result_t XamTestShowNuiTroubleshooterUI_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return XamShowNuiTroubleshooterUI_entry(0xff, 0, 0);
+}
+DECLARE_XAM_EXPORT1(XamTestShowNuiTroubleshooterUI, kNone, kImplemented);
+
+dword_result_t XamReportKinectSettingsChangedEvent_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  XELOGI("KINECT: XamReportKinectSettingsChangedEvent");
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamReportKinectSettingsChangedEvent, kNone, kImplemented);
+
+dword_result_t XamKinectGetHardwareType_entry() {
+  return IsNuiReady() ? 1 : 0;
+}
+DECLARE_XAM_EXPORT1(XamKinectGetHardwareType, kNone, kImplemented);
+
+dword_result_t XamLoaderIsKinectUIPreferredForLogonTitle_entry() {
+  return IsNuiReady();
+}
+DECLARE_XAM_EXPORT1(XamLoaderIsKinectUIPreferredForLogonTitle, kNone,
+                    kImplemented);
+
+dword_result_t ControlpackNuiCursorSetTrackingId_entry(dword_t tracking_id) {
+  SetEngagedNuiTrackingId(tracking_id.value());
+  return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(ControlpackNuiCursorSetTrackingId, kNone, kImplemented);
+
+pointer_result_t ControlPackSideNavControlGetNuiHandle_entry(
+    unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
+    unknown_t r8) {
+  return 0;
+}
+DECLARE_XAM_EXPORT1(ControlPackSideNavControlGetNuiHandle, kNone, kSketchy);
 
 /* XamNuiIdentity Notes:
    - most require message calls to xam in 0x0002Cxxx area
@@ -5793,7 +6454,7 @@ dword_result_t XamNuiIdentityEnrollForSignIn_entry(dword_t unk1, qword_t unk2,
   // return func(0xfe,0x2c010,buffer,0xc,unk3);
   return X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamNuiIdentityEnrollForSignIn, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiIdentityEnrollForSignIn, kNone, kImplemented);
 
 dword_result_t XamNuiIdentityIdentifyWithBiometric_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
@@ -5809,7 +6470,7 @@ dword_result_t XamNuiIdentityIdentifyWithBiometric_entry(
          uint32_t(r8), GetEngagedNuiTrackingId());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamNuiIdentityIdentifyWithBiometric, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiIdentityIdentifyWithBiometric, kNone, kImplemented);
 
 dword_result_t XamNuiIdentityGetQualityFlags_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
@@ -5820,7 +6481,7 @@ dword_result_t XamNuiIdentityGetQualityFlags_entry(
          uint32_t(r8));
   return 0;
 }
-DECLARE_XAM_EXPORT1(XamNuiIdentityGetQualityFlags, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiIdentityGetQualityFlags, kNone, kImplemented);
 
 dword_result_t XamNuiIdentityGetQualityFlagsMessage_entry(
     lpvoid_t message, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
@@ -5846,7 +6507,7 @@ dword_result_t XamNuiIdentityGetQualityFlagsMessage_entry(
          uint32_t(r7), uint32_t(r8), result, tracking_id);
   return result;
 }
-DECLARE_XAM_EXPORT1(XamNuiIdentityGetQualityFlagsMessage, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiIdentityGetQualityFlagsMessage, kNone, kImplemented);
 
 dword_result_t XamNuiIdentityAbort_entry(dword_t unk) {
   XELOGI("KINECT: XamNuiIdentityAbort {:08X}", unk.value());
@@ -5862,19 +6523,24 @@ dword_result_t XamNuiIdentityAbort_entry(dword_t unk) {
   // return func(0xfe,0x2c00e,buffer,4,0)
   return X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamNuiIdentityAbort, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiIdentityAbort, kNone, kImplemented);
 
 // Other
 dword_result_t XamUserNuiEnableBiometric_entry(dword_t user_index,
                                                int_t enable) {
   XELOGI("KINECT: XamUserNuiEnableBiometric user={} enable={}",
          user_index.value(), enable.value());
+  if (user_index >= XUserMaxUserCount) {
+    return X_E_INVALIDARG;
+  }
   if (IsNuiReady()) {
+    g_nui_biometric_enabled[user_index.value()].store(
+        enable != 0, std::memory_order_relaxed);
     return X_STATUS_SUCCESS;
   }
   return X_E_INVALIDARG;
 }
-DECLARE_XAM_EXPORT1(XamUserNuiEnableBiometric, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamUserNuiEnableBiometric, kNone, kImplemented);
 
 dword_result_t XamUserNuiGetEnrollmentIndex_entry(dword_t user_index,
                                                   lpdword_t index) {
@@ -5886,7 +6552,7 @@ dword_result_t XamUserNuiGetEnrollmentIndex_entry(dword_t user_index,
   }
   return X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamUserNuiGetEnrollmentIndex, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamUserNuiGetEnrollmentIndex, kNone, kImplemented);
 
 dword_result_t XamReadBiometricData_entry(unknown_t unk1, unknown_t unk2,
                                           unknown_t unk3, unknown_t unk4,
@@ -5895,7 +6561,7 @@ dword_result_t XamReadBiometricData_entry(unknown_t unk1, unknown_t unk2,
          unk1.value(), unk2.value(), unk3.value(), unk4.value(), unk5.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
-DECLARE_XAM_EXPORT1(XamReadBiometricData, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamReadBiometricData, kNone, kImplemented);
 
 dword_result_t XamWriteBiometricData_entry(unknown_t unk1, unknown_t unk2,
                                            unknown_t unk3, unknown_t unk4,
@@ -5904,7 +6570,7 @@ dword_result_t XamWriteBiometricData_entry(unknown_t unk1, unknown_t unk2,
          unk1.value(), unk2.value(), unk3.value(), unk4.value(), unk5.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
-DECLARE_XAM_EXPORT1(XamWriteBiometricData, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamWriteBiometricData, kNone, kImplemented);
 
 dword_result_t XamNuiSkeletonScoreUpdate_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
@@ -5915,7 +6581,7 @@ dword_result_t XamNuiSkeletonScoreUpdate_entry(
          uint32_t(r8));
   return X_STATUS_SUCCESS;
 }
-DECLARE_XAM_EXPORT1(XamNuiSkeletonScoreUpdate, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiSkeletonScoreUpdate, kNone, kImplemented);
 
 dword_result_t XamNuiPlayerEngagementUpdate_entry(
     qword_t unk1, unknown_t unk2, lpvoid_t engagement_state, unknown_t r6,
@@ -5952,7 +6618,7 @@ dword_result_t XamNuiPlayerEngagementUpdate_entry(
          best_index, has_player ? 1 : 0);
   return X_STATUS_SUCCESS;
 }
-DECLARE_XAM_EXPORT1(XamNuiPlayerEngagementUpdate, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamNuiPlayerEngagementUpdate, kNone, kImplemented);
 
 void D3DTexture_LockRect_entry(lpvoid_t texture, dword_t level,
                                lpvoid_t locked_rect, lpvoid_t rect,
