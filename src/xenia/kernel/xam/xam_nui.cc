@@ -487,6 +487,7 @@ class KinectV1SkeletonRuntime {
     StopSkeletonPoller();
     StopColorPoller();
     StopDc3DispatchThread();
+    StopTiltDispatchThread();
     EnsureKinectComInitializedForCurrentThread();
     std::lock_guard<std::mutex> lock(mutex_);
     if (sensor_) {
@@ -875,6 +876,16 @@ class KinectV1SkeletonRuntime {
     if (!angle) {
       return E_INVALIDARG;
     }
+    // With the elevation locked, once a title has issued a (virtual) tilt
+    // command, report that commanded angle back instead of the unmoved motor so
+    // titles that poll for the move to finish see it complete. Before any
+    // command we fall through to the real motor read so the actual mounted
+    // angle seeds the extrapolated floor plane.
+    if (cvars::xam_nui_lock_elevation &&
+        elevation_virtual_valid_.load(std::memory_order_relaxed)) {
+      *angle = last_elevation_angle_.load(std::memory_order_relaxed);
+      return S_OK;
+    }
     if (!EnsureStarted()) {
       return E_FAIL;
     }
@@ -898,11 +909,51 @@ class KinectV1SkeletonRuntime {
     if (!EnsureStarted()) {
       return E_FAIL;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    return sensor_ ? sensor_->NuiCameraElevationSetAngle(angle)
+    // Keep the physical sensor in its mounted position. Titles' start-up
+    // calibration tilts the camera down to scan the floor; that motion is
+    // disruptive and, on the desktop SDK, leaves the camera stuck pointing at
+    // the floor. When xam_nui_lock_elevation is set, never drive the motor --
+    // accept the commanded angle virtually so the title's calibration still
+    // completes (GetElevationAngle reports it back and the floor plane is
+    // extrapolated at that angle) while the real sensor never moves.
+    if (cvars::xam_nui_lock_elevation) {
+      last_elevation_angle_.store(angle, std::memory_order_relaxed);
+      elevation_virtual_valid_.store(true, std::memory_order_relaxed);
+      if (cvars::xam_nui_tilt_complete_notify) {
+        QueueTiltAngleNotification(angle);
+      }
+      return S_OK;
+    }
+    HRESULT hr = E_NOTIMPL;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      hr = sensor_ ? sensor_->NuiCameraElevationSetAngle(angle)
                    : nui_camera_elevation_set_angle_
                          ? nui_camera_elevation_set_angle_(angle)
                          : E_NOTIMPL;
+    }
+    if (SUCCEEDED(hr)) {
+      // Track the commanded angle so the floor-plane extrapolation (which
+      // emulates NUI_INITIALIZE_FLAG_EXTRAPOLATE_FLOOR_PLANE) can rebuild the
+      // floor for the title's scan even before the poller re-reads the motor.
+      last_elevation_angle_.store(angle, std::memory_order_relaxed);
+      // The real console / known-working reference delivers no tilt callback
+      // for the floor-scan calibration; the NUI runtime drives its own search
+      // off the skeleton/floor-clip-plane stream. Keep the dispatch path behind
+      // a cvar (default off) so SetElevationAngle just moves the motor.
+      if (cvars::xam_nui_tilt_complete_notify) {
+        QueueTiltAngleNotification(angle);
+      }
+    }
+    return hr;
+  }
+
+  void SetTiltCallback(uint32_t callback, uint32_t context) {
+    tilt_callback_context_.store(context, std::memory_order_relaxed);
+    tilt_callback_.store(callback, std::memory_order_release);
+    if (callback) {
+      EnsureTiltDispatchThread();
+    }
   }
 
  private:
@@ -2268,6 +2319,134 @@ class KinectV1SkeletonRuntime {
     dc3_dispatch_thread_->Create();
   }
 
+  void EnsureTiltDispatchThread() {
+    if (tilt_dispatch_thread_ || !kernel_state()) {
+      return;
+    }
+    tilt_dispatch_running_.store(true, std::memory_order_release);
+    tilt_dispatch_thread_ = object_ref<XHostThread>(new XHostThread(
+        kernel_state(), 128 * 1024, 0,
+        [this]() {
+          // The Detroit NUI runtime handles 0x2B00A as the physical tilt
+          // movement completion and reads a single signed angle from the
+          // payload. 0x2B00B is a separate auto-tilt request with a larger
+          // payload, so sending it here leaves floor search stuck at -25.
+          constexpr uint32_t kNuiTiltMoveCompleteNotification = 0x0002B00Au;
+          auto* thread = XThread::GetCurrentThread();
+          while (tilt_dispatch_running_.load(std::memory_order_acquire)) {
+            uint32_t serial = 0;
+            int32_t requested_angle = 0;
+            {
+              std::unique_lock<std::mutex> lock(tilt_dispatch_mutex_);
+              tilt_dispatch_cond_.wait(lock, [this] {
+                return tilt_notification_pending_.load(
+                           std::memory_order_relaxed) ||
+                       !tilt_dispatch_running_.load(std::memory_order_acquire);
+              });
+              if (!tilt_dispatch_running_.load(std::memory_order_acquire)) {
+                break;
+              }
+              tilt_notification_pending_.store(false,
+                                               std::memory_order_relaxed);
+              serial =
+                  tilt_command_serial_.load(std::memory_order_relaxed);
+              requested_angle =
+                  tilt_requested_angle_.load(std::memory_order_relaxed);
+            }
+
+            // XAM reports the completion after the physical motor settles.
+            // Waiting here lets the statically linked NUI runtime continue its
+            // floor-search state machine instead of leaving the camera at -25.
+            int32_t completed_angle = requested_angle;
+            int32_t previous_angle = std::numeric_limits<int32_t>::min();
+            uint32_t stable_samples = 0;
+            for (uint32_t sample = 0; sample < 24; ++sample) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(250));
+              if (!tilt_dispatch_running_.load(std::memory_order_acquire) ||
+                  serial !=
+                      tilt_command_serial_.load(std::memory_order_acquire)) {
+                break;
+              }
+              int32_t sampled_angle = requested_angle;
+              if (SUCCEEDED(GetElevationAngle(&sampled_angle))) {
+                completed_angle = sampled_angle;
+              }
+              stable_samples =
+                  completed_angle == previous_angle ? stable_samples + 1 : 0;
+              previous_angle = completed_angle;
+              if (stable_samples >= 2 &&
+                  std::abs(completed_angle - requested_angle) <= 1) {
+                break;
+              }
+            }
+            if (!tilt_dispatch_running_.load(std::memory_order_acquire) ||
+                serial != tilt_command_serial_.load(std::memory_order_acquire)) {
+              continue;
+            }
+
+            const uint32_t callback =
+                tilt_callback_.load(std::memory_order_acquire);
+            if (!callback || !kernel_state()) {
+              continue;
+            }
+            auto* memory = kernel_state()->memory();
+            uint32_t data_address =
+                tilt_callback_data_address_.load(std::memory_order_acquire);
+            if (!data_address) {
+              data_address = memory->SystemHeapAlloc(sizeof(uint32_t));
+              if (!data_address) {
+                continue;
+              }
+              tilt_callback_data_address_.store(data_address,
+                                                std::memory_order_release);
+            }
+            if (auto* data =
+                    memory->TranslateVirtual<uint8_t*>(data_address)) {
+              xe::store_and_swap<uint32_t>(
+                  data, static_cast<uint32_t>(completed_angle));
+            } else {
+              continue;
+            }
+
+            XELOGI(
+                "Kinect v1 tilt move complete: requested={} completed={} "
+                "callback={:08X}",
+                requested_angle, completed_angle, callback);
+            uint64_t args[] = {kNuiTiltMoveCompleteNotification, data_address};
+            kernel_state()->processor()->Execute(thread->thread_state(),
+                                                 callback, args,
+                                                 xe::countof(args));
+          }
+          return 0;
+        },
+        kernel_state()->GetSystemProcess()));
+    tilt_dispatch_thread_->set_name("NUI Tilt Dispatch");
+    tilt_dispatch_thread_->Create();
+  }
+
+  void QueueTiltAngleNotification(int32_t angle) {
+    if (!tilt_callback_.load(std::memory_order_acquire)) {
+      return;
+    }
+    EnsureTiltDispatchThread();
+    tilt_requested_angle_.store(angle, std::memory_order_relaxed);
+    tilt_command_serial_.fetch_add(1, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(tilt_dispatch_mutex_);
+      tilt_notification_pending_.store(true, std::memory_order_relaxed);
+    }
+    tilt_dispatch_cond_.notify_one();
+  }
+
+  void StopTiltDispatchThread() {
+    if (!tilt_dispatch_thread_) {
+      return;
+    }
+    tilt_dispatch_running_.store(false, std::memory_order_release);
+    tilt_dispatch_cond_.notify_all();
+    tilt_dispatch_thread_->Wait(0, 0, 0, nullptr);
+  }
+
   void SignalDc3CameraDepthEvent(xe::Memory* memory) {
     auto* state = kernel_state();
     if (!state || !memory || !cvars::xam_nui_dc3_camera_dispatch ||
@@ -3312,8 +3491,53 @@ class KinectV1SkeletonRuntime {
     guest_frame->timestamp = static_cast<int64_t>(host_frame.timestamp.QuadPart);
     guest_frame->frame_number = host_frame.frame_number;
     guest_frame->flags = host_frame.flags;
-    WriteGuestVector(guest_frame->floor_clip_plane,
-                     host_frame.floor_clip_plane);
+
+    // Emulate the Xbox NUI_INITIALIZE_FLAG_EXTRAPOLATE_FLOOR_PLANE (XDK
+    // nuiapi.h 0x800), which the desktop Kinect v1 SDK does not implement. Xbox
+    // titles' start-up "lower the sensor to scan the floor / set the field of
+    // view" calibration reads vFloorClipPlane to locate the floor and then
+    // raises the camera; on real hardware the runtime fills that plane from the
+    // camera tilt even with no body in view. The Windows SDK instead leaves it
+    // zero until a skeleton is tracked, so the calibration lowers and hangs
+    // forever. When the SDK left the plane empty, rebuild it from the real
+    // elevation angle and an assumed sensor height. A tracked body's real plane
+    // is non-zero and is always passed through untouched, so gameplay scoring
+    // (gravity-from-floor leveling below) is unaffected.
+    NuiVector4 effective_floor = host_frame.floor_clip_plane;
+    {
+      const float fl = std::sqrt(effective_floor.x * effective_floor.x +
+                                 effective_floor.y * effective_floor.y +
+                                 effective_floor.z * effective_floor.z);
+      if (fl < 1e-3f && cvars::xam_nui_extrapolate_floor_plane) {
+        // Kinect camera space: +Y up, +Z forward. The floor's up-normal at a
+        // signed elevation angle a (a < 0 looks down) is (0, cos a, sin a); the
+        // plane is Hessian-normal A x + B y + C z + D = 0 with D the positive
+        // camera-to-floor (sensor height) distance. A tiny non-zero A keeps all
+        // four components non-zero so titles that gate "floor found" on every
+        // component being set still accept the plane.
+        const float a =
+            static_cast<float>(
+                last_elevation_angle_.load(std::memory_order_relaxed)) *
+            0.0174532925199f;  // degrees -> radians
+        const float height = std::max(
+            0.1f, static_cast<float>(cvars::xam_nui_camera_height_meters));
+        effective_floor.x = 1e-4f;
+        effective_floor.y = std::cos(a);
+        effective_floor.z = std::sin(a);
+        effective_floor.w = height;
+        if (!floor_extrapolation_logged_.exchange(true,
+                                                  std::memory_order_relaxed)) {
+          XELOGI(
+              "Kinect floor clip plane extrapolated for sensor calibration "
+              "(no SDK floor; angle={} deg, height={:.2f} m): "
+              "({:.4f},{:.3f},{:.3f},{:.3f})",
+              last_elevation_angle_.load(std::memory_order_relaxed), height,
+              effective_floor.x, effective_floor.y, effective_floor.z,
+              effective_floor.w);
+        }
+      }
+    }
+    WriteGuestVector(guest_frame->floor_clip_plane, effective_floor);
     WriteGuestVector(guest_frame->normal_to_gravity,
                      host_frame.normal_to_gravity);
 
@@ -3337,9 +3561,9 @@ class KinectV1SkeletonRuntime {
       if (!gravity_zero) {
         // SDK supplied a real gravity vector; trust it (already copied above).
       } else if (cvars::xam_nui_gravity_from_floor) {
-        const float fx = host_frame.floor_clip_plane.x;
-        const float fy = host_frame.floor_clip_plane.y;
-        const float fz = host_frame.floor_clip_plane.z;
+        const float fx = effective_floor.x;
+        const float fy = effective_floor.y;
+        const float fz = effective_floor.z;
         const float len = std::sqrt(fx * fx + fy * fy + fz * fz);
         if (len > 1e-3f) {
           // Fresh floor plane this frame: normalise and low-pass into the held
@@ -3480,6 +3704,17 @@ class KinectV1SkeletonRuntime {
     poller_thread_ = std::thread([this]() {
       EnsureKinectComInitializedForCurrentThread();
       XELOGI("Kinect v1 skeleton background polling started");
+      // Seed the cached elevation angle from the physical motor once so the
+      // extrapolated floor plane reflects the real sensor tilt even before the
+      // title issues its first SetElevationAngle. Done here (off any held lock)
+      // because GetElevationAngle takes the runtime mutex.
+      {
+        int32_t seed_angle = 0;
+        if (SUCCEEDED(GetElevationAngle(&seed_angle))) {
+          last_elevation_angle_.store(seed_angle, std::memory_order_relaxed);
+        }
+      }
+      uint32_t elevation_refresh = 0;
       // Per-second delivery-health summary, gated behind the same diagnostic
       // cvar as the skeleton-value dump. Answers "is Xenia keeping up with the
       // Kinect constantly?": frames/s should hold ~30 and the per-frame delivery
@@ -3498,6 +3733,17 @@ class KinectV1SkeletonRuntime {
                                      poll_start - prev_poll_start)
                                      .count();
         prev_poll_start = poll_start;
+        // Track the physical motor (~1 Hz, off any held lock) so the
+        // extrapolated floor plane rotates as the sensor tilts during the
+        // start-up floor scan and follows any manual tilt. Cheap relative to
+        // the depth work below; throttled to keep skeleton delivery at ~30 Hz.
+        if ((elevation_refresh++ % 30u) == 0u) {
+          int32_t motor_angle = 0;
+          if (SUCCEEDED(GetElevationAngle(&motor_angle))) {
+            last_elevation_angle_.store(motor_angle,
+                                        std::memory_order_relaxed);
+          }
+        }
         const bool skeleton_updated =
             PollSkeletonFrameOnce(kNuiSkeletonPollWaitMs);
         const auto after_skel = std::chrono::steady_clock::now();
@@ -3721,6 +3967,29 @@ class KinectV1SkeletonRuntime {
   std::vector<uint8_t> dc3_cs640_;  // 640x480 color-space depth for DC3 push bufs
   std::mutex dc3_dispatch_mutex_;
   std::condition_variable dc3_dispatch_cond_;
+  // XAM's tilt service reports asynchronous motor completion to the callback
+  // registered by the statically linked NUI runtime. Without this notification,
+  // its floor search moves to -25 degrees and never issues the return move.
+  object_ref<XHostThread> tilt_dispatch_thread_;
+  std::atomic<bool> tilt_dispatch_running_{false};
+  std::atomic<bool> tilt_notification_pending_{false};
+  std::atomic<uint32_t> tilt_callback_{0};
+  std::atomic<uint32_t> tilt_callback_context_{0};
+  std::atomic<uint32_t> tilt_callback_data_address_{0};
+  std::atomic<uint32_t> tilt_command_serial_{0};
+  std::atomic<int32_t> tilt_requested_angle_{0};
+  std::mutex tilt_dispatch_mutex_;
+  std::condition_variable tilt_dispatch_cond_;
+  // Last known camera elevation angle (degrees), updated on every
+  // SetElevationAngle and refreshed from the motor by the skeleton poller. Used
+  // to synthesize the floor clip plane for titles whose start-up "scan the
+  // floor" calibration reads a floor plane the Windows SDK never fills in.
+  std::atomic<int32_t> last_elevation_angle_{0};
+  // Set once a title issues a tilt command while xam_nui_lock_elevation is on,
+  // so GetElevationAngle reports the commanded (virtual) angle instead of the
+  // unmoved motor. Cleared (default) means "report the real mounted angle".
+  std::atomic<bool> elevation_virtual_valid_{false};
+  std::atomic<bool> floor_extrapolation_logged_{false};
   // JD4 (555308B5) drives the camera with a PUSH model: it registers physical
   // frame buffers via _NUICAM opcode 0x05 and never calls the pull-fetch path
   // (0x1004/0x1402), so the host must fill those buffers itself. These hold the
@@ -5802,20 +6071,9 @@ dword_result_t XamNuiCameraElevationGetAngle_entry(lpqword_t unk1,
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationGetAngle, kNone, kImplemented);
 
-dword_result_t XamNuiCameraElevationSetAngle_entry(unknown_t unk1,
-                                                   unknown_t unk2,
-                                                   unknown_t unk3) {
-  XELOGI("KINECT: XamNuiCameraElevationSetAngle {:08X} {:08X} {:08X}",
-         unk1.value(), unk2.value(), unk3.value());
-  const int32_t candidates[] = {static_cast<int32_t>(unk1.value()),
-                                static_cast<int32_t>(unk2.value()),
-                                static_cast<int32_t>(unk3.value())};
-  for (int32_t angle : candidates) {
-    if (angle >= -27 && angle <= 27) {
-      return SetNuiCameraElevationAngle(angle);
-    }
-  }
-  return X_E_INVALIDARG;
+dword_result_t XamNuiCameraElevationSetAngle_entry(int_t angle) {
+  XELOGI("KINECT: XamNuiCameraElevationSetAngle {}", angle.value());
+  return SetNuiCameraElevationAngle(angle.value());
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetAngle, kNone, kImplemented);
 
@@ -5878,6 +6136,10 @@ dword_result_t XamNuiCameraTiltSetCallback_entry(unknown_t callback,
                                                  unknown_t context) {
   XELOGI("KINECT: XamNuiCameraTiltSetCallback callback={:08X} context={:08X}",
          callback.value(), context.value());
+#if XE_PLATFORM_WIN32
+  GetKinectV1SkeletonRuntime().SetTiltCallback(callback.value(),
+                                              context.value());
+#endif
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraTiltSetCallback, kNone, kImplemented);

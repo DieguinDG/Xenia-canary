@@ -140,3 +140,51 @@ DEFINE_bool(xam_nui_drive_tracked_skeletons, false,
             "titles get a whole-room silhouette instead of a body cutout. "
             "Disable to fall back to pure automatic tracking.",
             "Kernel");
+DEFINE_bool(
+    xam_nui_extrapolate_floor_plane, true,
+    "Emulate the Xbox NUI_INITIALIZE_FLAG_EXTRAPOLATE_FLOOR_PLANE (XDK "
+    "nuiapi.h 0x800), which the desktop Kinect v1 SDK does not implement. On "
+    "real hardware the runtime reports a floor clip plane derived from the "
+    "camera tilt even with NO body in view, so a title's start-up 'lower the "
+    "sensor to scan the floor / set the field of view' calibration can finish "
+    "and raise the camera. The Windows SDK leaves vFloorClipPlane zero until a "
+    "skeleton is tracked, so that calibration lowers and then hangs forever. "
+    "When set, the host synthesizes the floor plane from the real elevation "
+    "angle and an assumed camera height whenever (and only when) the SDK left "
+    "it empty; a tracked body's real floor plane is never overridden. Disable "
+    "to pass the SDK's raw (usually zero) floor plane through unchanged.",
+    "Kernel");
+DEFINE_double(
+    xam_nui_camera_height_meters, 1.68,
+    "Assumed Kinect sensor height above the floor, in metres, used to "
+    "synthesize the floor clip plane distance (D) when "
+    "xam_nui_extrapolate_floor_plane fills in a plane the SDK left empty. The "
+    "desktop SDK cannot measure the height without a tracked body, so this is "
+    "the fallback the title calibrates its field of view against (the official "
+    "Kinect 'assume 5.5 ft off the floor' default is 1.68). Set it to your "
+    "real sensor height for the most accurate start-up framing.",
+    "Kernel");
+DEFINE_bool(
+    xam_nui_tilt_complete_notify, false,
+    "Fire an asynchronous XAM tilt-move-complete notification (message "
+    "0x0002B00A) to the title's registered tilt callback after the camera "
+    "elevation motor settles. The proven-working reference behaviour (and the "
+    "real console for the floor-scan calibration) delivers no such callback - "
+    "the statically linked NUI runtime drives its own floor search off the "
+    "live skeleton/floor-clip-plane stream - so this is OFF by default and "
+    "XamNuiCameraElevationSetAngle simply forwards the angle to the motor. "
+    "Enable only to experiment with the callback path.",
+    "Kernel");
+DEFINE_bool(
+    xam_nui_lock_elevation, true,
+    "Keep the Kinect tilt motor locked in its mounted position and never let a "
+    "title physically move it. Titles tilt the camera down at start-up to scan "
+    "the floor; that motion is disruptive and, on the desktop SDK, can leave "
+    "the sensor stuck pointing at the floor. When set, XamNuiCameraElevation"
+    "SetAngle does not drive the motor - it accepts the commanded angle "
+    "virtually and XamNuiCameraElevationGetAngle reports that value back, so a "
+    "title's calibration still completes (paired with "
+    "xam_nui_extrapolate_floor_plane, which supplies the floor plane at the "
+    "commanded angle) while the real sensor stays put. Disable to allow titles "
+    "to physically tilt the sensor again.",
+    "Kernel");

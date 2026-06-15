@@ -30,5 +30,9 @@ DECLARE_int32(xam_nui_color_view_x_offset);
 DECLARE_bool(xam_nui_synthesize_head_for_facecam);
 DECLARE_int32(xam_nui_log_skeleton_values);
 DECLARE_bool(xam_nui_gravity_from_floor);
+DECLARE_bool(xam_nui_extrapolate_floor_plane);
+DECLARE_double(xam_nui_camera_height_meters);
+DECLARE_bool(xam_nui_tilt_complete_notify);
+DECLARE_bool(xam_nui_lock_elevation);
 
 #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
