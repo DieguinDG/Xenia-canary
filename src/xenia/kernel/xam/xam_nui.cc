@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -30,6 +31,7 @@
 #endif  // XE_PLATFORM_WIN32
 
 #include "xenia/emulator.h"
+#include "xenia/cpu/processor.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/kernel/kernel_flags.h"
@@ -38,6 +40,7 @@
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xevent.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/ui/imgui_dialog.h"
 #include "xenia/ui/imgui_drawer.h"
 #include "xenia/ui/window.h"
@@ -483,6 +486,7 @@ class KinectV1SkeletonRuntime {
   void Shutdown() {
     StopSkeletonPoller();
     StopColorPoller();
+    StopDc3DispatchThread();
     EnsureKinectComInitializedForCurrentThread();
     std::lock_guard<std::mutex> lock(mutex_);
     if (sensor_) {
@@ -720,6 +724,49 @@ class KinectV1SkeletonRuntime {
     guest_set_tracked_skeletons_.store(true, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(mutex_);
     return SetTrackedSkeletons(first_tracking_id, second_tracking_id);
+  }
+
+  // Record a JD4 _NUICAM opcode 0x05 frame-buffer registration. Only the type-4
+  // 640x480x16bpp depth+player buffers (the silhouette, size >= 0x96000) are
+  // captured; deduplicated and capped. The depth pump fills these each frame.
+  void RegisterJd4CameraBuffer(uint32_t type, uint32_t phys_addr,
+                               uint32_t size) {
+    constexpr uint32_t kSilhouetteBytes = 640u * 480u * sizeof(uint16_t);
+    if (!phys_addr || size < kSilhouetteBytes) {
+      return;
+    }
+    // type 4 = NUI_IMAGE_TYPE_DEPTH_AND_PLAYER_INDEX_IN_COLOR_SPACE (the mask);
+    // type 2 = NUI_IMAGE_TYPE_COLOR_YUV (the camera the silhouette is masked
+    // from). DC3's silhouette descriptor (ctx+0x80) references BOTH a colour
+    // (type-2) and a depth (type-4) buffer, so both must be filled or the
+    // silhouette has the mask but no colour -> renders empty.
+    std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers>* buffers = nullptr;
+    std::atomic<uint32_t>* count_ref = nullptr;
+    const char* label = nullptr;
+    if (type == 4u) {
+      buffers = &jd4_depth_buffers_;
+      count_ref = &jd4_depth_buffer_count_;
+      label = "depth";
+    } else if (type == 2u) {
+      buffers = &jd4_color_buffers_;
+      count_ref = &jd4_color_buffer_count_;
+      label = "color";
+    } else {
+      return;
+    }
+    const uint32_t count = count_ref->load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < count; ++i) {
+      if ((*buffers)[i].load(std::memory_order_relaxed) == phys_addr) {
+        return;  // already registered
+      }
+    }
+    if (count >= kJd4MaxCameraBuffers) {
+      return;
+    }
+    (*buffers)[count].store(phys_addr, std::memory_order_relaxed);
+    count_ref->store(count + 1, std::memory_order_release);
+    XELOGI("JD4 camera {} buffer #{} registered: phys={:08X} size={:X}", label,
+           count + 1, phys_addr, size);
   }
 
   bool HasDepthFrame() const {
@@ -1904,8 +1951,14 @@ class KinectV1SkeletonRuntime {
     if (!state || !memory) {
       return;
     }
-    if ((state->title_id() & 0xFFFFFF00u) != 0x55530800u) {
-      return;  // only the Just Dance 2019 family (device struct @0x82FE3110)
+    if (state->title_id() != 0x555308D9u) {
+      // EXACT JD2019 title id only. The whole 0x555308xx "Just Dance" family
+      // shares this id space (e.g. Just Dance 4 = 0x555308B5), but the device
+      // struct @0x82FE3110 and the reversed dispatcher addresses below are
+      // JD2019-specific. For any other Just Dance title that guest address is
+      // unmapped, so TranslateVirtual hands back a pointer into uncommitted
+      // guest space and the load below faults (host AV). Gate tightly.
+      return;
     }
     constexpr uint32_t kJdNuiDevice = 0x82FE3110u;
     auto* ready_p = memory->TranslateVirtual<uint8_t*>(kJdNuiDevice + 0x80u);
@@ -1988,6 +2041,272 @@ class KinectV1SkeletonRuntime {
           "depth640={:08X} consumed_last={}",
           sn, desc, prev_a0, depth640, (prev_a0 != desc) ? 1 : 0);
     }
+  }
+
+  // Emulate the NUI camera "driver" DELIVERING a depth frame to DC3. PROVEN from
+  // the XDK (XStudioApi.h): the camera service delivers a frame by CALLING the
+  // title's registered stream callback. DC3 registers callback 0x829CE1C0 via
+  // _NUICAM opcode 0x05 (req[5]); that callback writes the frame descriptor to
+  // NUI-context+0xA0, KeSetEvents context+0x38, AND itself issues
+  // XamXStudioRequest(0x1004) + reads the GPU fence -- i.e. the real per-frame
+  // processing lives INSIDE the callback, so merely poking ctx+0xA0/+0x38 from
+  // the host did nothing (DC3 calls 0x1004 zero times). The only faithful fix is
+  // to actually CALL 0x829CE1C0 each frame. Guest functions must run on a guest
+  // thread, so a dedicated XHostThread (guest context) is woken per depth frame
+  // and Executes the callback with r3 = the NUI context (0x8311C8A0, the value
+  // the callback recomputes for itself), r4 = 0 (status >= 0), r5 = 0x96000 (the
+  // 640x480x16bpp frame size it validates). Opt-in (cvar) + title-gated +
+  // self-guarded so it cannot disturb DC3's working tracking unless enabled.
+  void EnsureDc3DispatchThread() {
+    if (dc3_dispatch_thread_) {
+      return;
+    }
+    dc3_dispatch_running_.store(true, std::memory_order_release);
+    dc3_dispatch_thread_ = object_ref<XHostThread>(new XHostThread(
+        kernel_state(), 128 * 1024, 0,
+        [this]() {
+          auto* thread = XThread::GetCurrentThread();
+          while (dc3_dispatch_running_.load(std::memory_order_acquire)) {
+            {
+              std::unique_lock<std::mutex> lk(dc3_dispatch_mutex_);
+              dc3_dispatch_cond_.wait(lk, [this] {
+                return dc3_frame_pending_.load(std::memory_order_relaxed) ||
+                       !dc3_dispatch_running_.load(std::memory_order_acquire);
+              });
+              if (!dc3_dispatch_running_.load(std::memory_order_acquire)) {
+                break;
+              }
+              dc3_frame_pending_.store(0, std::memory_order_relaxed);
+            }
+            // Call DC3's _NUICAM type-4 depth callback as the driver would.
+            // r3 = a SYNTHESIZED request object whose +0x10 points to a writable
+            // 0x90 frame descriptor (the only field the callback dereferences
+            // from r3 -- 829CE208 `lwz r30,0x10(r29)`). The callback recomputes
+            // the global NUI context (0x8311C8A0) itself, so we don't pass it.
+            const uint32_t r3 = dc3_callback_r3_.load(std::memory_order_acquire);
+            if (!r3) {
+              continue;
+            }
+            // The hardware driver pre-populates the frame descriptor's BUFFER
+            // field before calling the callback; our zeroed descriptor left it 0
+            // (dump showed desc[+64]=0), so the consumer had no depth to render.
+            // Set desc+0x64 = the registered depth buffer (the callback does not
+            // overwrite +0x64, so it persists through the call).
+            {
+              auto* mem0 = kernel_state()->memory();
+              const uint32_t descp0 =
+                  dc3_callback_desc_.load(std::memory_order_relaxed);
+              const uint32_t buf0 =
+                  jd4_depth_buffers_[0].load(std::memory_order_relaxed);
+              if (descp0 && buf0) {
+                if (auto* p =
+                        mem0->TranslateVirtual<uint8_t*>(descp0 + 0x64u)) {
+                  xe::store_and_swap<uint32_t>(p, buf0);
+                }
+              }
+            }
+            uint64_t args[] = {static_cast<uint64_t>(r3), 0ull, 0x96000ull};
+            kernel_state()->processor()->Execute(thread->thread_state(),
+                                                 0x829CE1C0u, args, 3);
+            // Deliver the COLOUR frame too (type-2 callback 0x829CE568): the
+            // silhouette = colour masked by depth, so both must arrive. Point its
+            // descriptor +0x64 at the registered colour buffer (0xBDD30000).
+            const uint32_t cr3 =
+                dc3_color_r3_.load(std::memory_order_acquire);
+            const uint32_t cbuf =
+                jd4_color_buffers_[0].load(std::memory_order_relaxed);
+            if (cr3 && cbuf) {
+              auto* memc = kernel_state()->memory();
+              const uint32_t cdescp =
+                  dc3_color_desc_.load(std::memory_order_relaxed);
+              if (cdescp) {
+                if (auto* p =
+                        memc->TranslateVirtual<uint8_t*>(cdescp + 0x64u)) {
+                  xe::store_and_swap<uint32_t>(p, cbuf);
+                }
+              }
+              uint64_t cargs[] = {static_cast<uint64_t>(cr3), 0ull, 0x96000ull};
+              kernel_state()->processor()->Execute(thread->thread_state(),
+                                                   0x829CE568u, cargs, 3);
+            }
+            static std::atomic<uint32_t> n{0};
+            const uint32_t c = n.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (c <= 4 || c % 300 == 0) {
+              // Dump what the callback produced so we can see what the downstream
+              // consumer would read (descriptor fields + the linked ctx+0xA0).
+              auto* mem = kernel_state()->memory();
+              const uint32_t descp =
+                  dc3_callback_desc_.load(std::memory_order_relaxed);
+              auto rd = [&](uint32_t a) -> uint32_t {
+                auto* p = mem->TranslateVirtual<uint8_t*>(a);
+                return p ? xe::load_and_swap<uint32_t>(p) : 0xFFFFFFFFu;
+              };
+              XELOGI(
+                  "DC3 callback #{}: desc[+00]={:08X} [+04]={:08X} [+58]={:08X} "
+                  "[+5C]={:08X} [+60]={:08X} [+64]={:08X} ctx[+A0]={:08X} "
+                  "ctx[+38evt]={:08X}",
+                  c, rd(descp + 0x00), rd(descp + 0x04), rd(descp + 0x58),
+                  rd(descp + 0x5C), rd(descp + 0x60), rd(descp + 0x64),
+                  rd(0x8311C8A0u + 0xA0u), rd(0x8311C8A0u + 0x38u));
+              // The consumer (thread 0x12) drains a lockfree queue at ctx+0x2FE8
+              // and the producer (0x829CF0D8) pulls frame SLOTS from the array at
+              // ctx+0x2FF0 indexed by ctx+0x3008. Dump that state to learn the
+              // slot/frame-node structure (and whether DC3 bound a slot to our
+              // buffer 0xBDF00000), so we can enqueue a real frame node.
+              constexpr uint32_t kCtx = 0x8311C8A0u;
+              XELOGI(
+                  "DC3 queue/slots #{}: q[2FE8]={:08X} idx[3008]={:08X} "
+                  "flag[2FFC]={:08X} slots[2FF0..]={:08X} {:08X} {:08X} {:08X}",
+                  c, rd(kCtx + 0x2FE8), rd(kCtx + 0x3008), rd(kCtx + 0x2FFC),
+                  rd(kCtx + 0x2FF0), rd(kCtx + 0x2FF4), rd(kCtx + 0x2FF8),
+                  rd(kCtx + 0x2FFC));
+              const uint32_t idx = rd(kCtx + 0x3008);
+              const uint32_t slot =
+                  (idx < 8u) ? rd(kCtx + 0x2FF0 + idx * 4u) : 0u;
+              if (slot && slot != 0xFFFFFFFFu) {
+                XELOGI(
+                    "DC3 slot[idx={}]={:08X}: +0x1C={:08X} +0x34={:08X} "
+                    "+0x3D10={:08X} +0x3D14={:08X} +0x3D18={:08X}",
+                    idx, slot, rd(slot + 0x1C), rd(slot + 0x34),
+                    rd(slot + 0x3D10), rd(slot + 0x3D14), rd(slot + 0x3D18));
+              }
+              // DECISIVE one-shot scan: does DC3 ever reference our depth buffer
+              // (0xBDF00000) in its slot objects / NUI context? If found, DC3
+              // reads our buffer (issue is downstream); if NEVER, the slot->buffer
+              // link is missing (the precise fix).
+              static std::atomic<uint32_t> scanned{0};
+              uint32_t expz = 0;
+              const uint32_t target =
+                  jd4_depth_buffers_[0].load(std::memory_order_relaxed);
+              if (target &&
+                  scanned.compare_exchange_strong(expz, 1,
+                                                  std::memory_order_relaxed)) {
+                uint32_t hits = 0;
+                for (uint32_t scan = slot ? slot : kCtx;
+                     scan < (slot ? slot : kCtx) + 0x4000u && hits < 8;
+                     scan += 4) {
+                  if (rd(scan) == target) {
+                    XELOGI("DC3 buffer {:08X} referenced @ {:08X} (slot+0x{:X})",
+                           target, scan, scan - (slot ? slot : kCtx));
+                    ++hits;
+                  }
+                }
+                // also scan the context block 0x8311C8A0..+0x8000
+                for (uint32_t scan = kCtx; scan < kCtx + 0x8000u && hits < 16;
+                     scan += 4) {
+                  if (rd(scan) == target) {
+                    XELOGI("DC3 buffer {:08X} referenced @ {:08X} (ctx+0x{:X})",
+                           target, scan, scan - kCtx);
+                    ++hits;
+                  }
+                }
+                XELOGI("DC3 buffer-ref scan done: target={:08X} hits={}", target,
+                       hits);
+                // Dump the 3 stream descriptors (ctx+0x80, +0xC0, +0x100; the
+                // buffer sits at +0xC of each). Reveals type/dims/stride/format =
+                // how DC3 interprets the buffer (and which is the silhouette).
+                for (uint32_t d = 0; d < 3; ++d) {
+                  const uint32_t base = kCtx + 0x80u + d * 0x40u;
+                  XELOGI(
+                      "DC3 streamdesc[{}] @ctx+0x{:X}: {:08X} {:08X} {:08X} "
+                      "{:08X} | buf={:08X} {:08X} {:08X} {:08X} | {:08X} "
+                      "{:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
+                      d, 0x80u + d * 0x40u, rd(base + 0x00), rd(base + 0x04),
+                      rd(base + 0x08), rd(base + 0x0C), rd(base + 0x10),
+                      rd(base + 0x14), rd(base + 0x18), rd(base + 0x1C),
+                      rd(base + 0x20), rd(base + 0x24), rd(base + 0x28),
+                      rd(base + 0x2C), rd(base + 0x30), rd(base + 0x34),
+                      rd(base + 0x38), rd(base + 0x3C));
+                }
+              }
+            }
+          }
+          return 0;
+        },
+        kernel_state()->GetSystemProcess()));
+    dc3_dispatch_thread_->set_name("DC3 NUI Camera Dispatch");
+    dc3_dispatch_thread_->Create();
+  }
+
+  void SignalDc3CameraDepthEvent(xe::Memory* memory) {
+    auto* state = kernel_state();
+    if (!state || !memory || !cvars::xam_nui_dc3_camera_dispatch ||
+        state->title_id() != 0x373307D9u) {
+      return;
+    }
+    if (!jd4_depth_buffer_count_.load(std::memory_order_acquire)) {
+      return;  // DC3 hasn't registered its push buffers yet
+    }
+    // The consume event (context+0x38) must be an initialised X_KEVENT (its first
+    // dword is non-zero) before DC3's dispatcher is ready to consume a frame.
+    auto* ev38 = memory->TranslateVirtual<uint8_t*>(0x8311C8A0u + 0x38u);
+    if (!ev38 || !xe::load_and_swap<uint32_t>(ev38)) {
+      return;
+    }
+    // Lazily synthesize the callback's r3: a request object whose +0x10 points to
+    // a zeroed 0x90 frame descriptor. 829CE1C0 writes the descriptor (flags,
+    // timestamps), links it to the global NUI context+0xA0, fires the consume
+    // event and pulls via XStudio 0x1004 -- all from a VALID descriptor, instead
+    // of the garbage [0x8311C8A0+0x10] that faulted the previous attempt.
+    if (!dc3_callback_r3_.load(std::memory_order_acquire)) {
+      const uint32_t desc = memory->SystemHeapAlloc(0x100u);
+      const uint32_t obj = memory->SystemHeapAlloc(0x100u);
+      if (!desc || !obj) {
+        return;
+      }
+      if (auto* dz = memory->TranslateVirtual<uint8_t*>(desc)) {
+        std::memset(dz, 0, 0x100u);
+      }
+      if (auto* oz = memory->TranslateVirtual<uint8_t*>(obj)) {
+        std::memset(oz, 0, 0x100u);
+      }
+      if (auto* p10 = memory->TranslateVirtual<uint8_t*>(obj + 0x10u)) {
+        xe::store_and_swap<uint32_t>(p10, desc);
+      }
+      dc3_callback_desc_.store(desc, std::memory_order_relaxed);
+      dc3_callback_r3_.store(obj, std::memory_order_release);
+      XELOGI("DC3 synthetic callback r3={:08X} (desc={:08X})", obj, desc);
+    }
+    // Second synthetic r3 for the COLOUR (type-2) callback 0x829CE568 -- the
+    // silhouette is the colour camera masked by the depth, so the colour frame
+    // must also be delivered (its descriptor +0x64 = the registered colour
+    // buffer 0xBDD30000).
+    if (!dc3_color_r3_.load(std::memory_order_acquire)) {
+      const uint32_t desc = memory->SystemHeapAlloc(0x100u);
+      const uint32_t obj = memory->SystemHeapAlloc(0x100u);
+      if (desc && obj) {
+        if (auto* dz = memory->TranslateVirtual<uint8_t*>(desc)) {
+          std::memset(dz, 0, 0x100u);
+        }
+        if (auto* oz = memory->TranslateVirtual<uint8_t*>(obj)) {
+          std::memset(oz, 0, 0x100u);
+        }
+        if (auto* p10 = memory->TranslateVirtual<uint8_t*>(obj + 0x10u)) {
+          xe::store_and_swap<uint32_t>(p10, desc);
+        }
+        dc3_color_desc_.store(desc, std::memory_order_relaxed);
+        dc3_color_r3_.store(obj, std::memory_order_release);
+        XELOGI("DC3 synthetic COLOR callback r3={:08X} (desc={:08X})", obj,
+               desc);
+      }
+    }
+    EnsureDc3DispatchThread();
+    {
+      std::lock_guard<std::mutex> lk(dc3_dispatch_mutex_);
+      dc3_frame_pending_.store(1, std::memory_order_relaxed);
+    }
+    dc3_dispatch_cond_.notify_one();
+  }
+
+  void StopDc3DispatchThread() {
+    if (!dc3_dispatch_thread_) {
+      return;
+    }
+    // Signal the loop to exit; the thread observes it and returns. The object_ref
+    // is released when the runtime is destroyed (don't drop it while it may still
+    // be mid-Execute of a guest callback).
+    dc3_dispatch_running_.store(false, std::memory_order_release);
+    dc3_dispatch_cond_.notify_all();
   }
 
   void PublishDepthToGuest() {
@@ -2133,6 +2452,24 @@ class KinectV1SkeletonRuntime {
     if (latest_depth_.size() != kNuiDepthWidth * kNuiDepthHeight) {
       return;
     }
+    // DECISIVE PROBE (xam_nui_depth_test_pattern): overwrite the SOURCE depth so
+    // a bright full-frame gradient propagates into EVERY downstream buffer at
+    // once -- the CPU/LockRect buffers (flat/stride/depth_color384, which the
+    // title's AtgNuiVisualization::SetDepthTexture LockRect-reads) AND the GPU
+    // title surface. Every pixel carries depth + player-index bit 1, so it
+    // survives segmentation. If the title then shows a gradient where the
+    // silhouette belongs, it IS consuming our depth and only data/format
+    // remains; if it stays black, the title reads a surface we are not feeding.
+    if (cvars::xam_nui_depth_test_pattern) {
+      for (uint32_t i = 0; i < latest_depth_.size(); ++i) {
+        const uint32_t x = i % kNuiDepthWidth;
+        const uint32_t y = i / kNuiDepthWidth;
+        const uint16_t depth_mm = static_cast<uint16_t>(800 + ((x + y) & 0x3FF));
+        latest_depth_[i] = static_cast<uint16_t>((depth_mm << 3) | 0x1);
+      }
+      latest_depth_color_space_ = latest_depth_;
+      latest_depth_color_space_valid_.store(true, std::memory_order_relaxed);
+    }
     for (uint32_t y = 0; y < kNuiDepthHeight; ++y) {
       uint8_t* flat_row = flat + y * kNuiDepthWidth * sizeof(uint16_t);
       uint8_t* stride_row = stride + y * stride_width * sizeof(uint16_t);
@@ -2182,23 +2519,65 @@ class KinectV1SkeletonRuntime {
         }
       }
     }
-    // Also fill a title-managed NUI depth surface if the GPU shared-memory
-    // uploader registered one. Same 384-wide, pitch-768,
-    // big-endian layout as the stride buffer above. The registered address is a
-    // physical guest address, so translate via TranslatePhysical.
+    // The GPU samples THIS physical surface for the DC3/DC1 silhouette, NOT the
+    // SystemHeapAlloc'd depth_color384 buffer above: the title's texture fetch
+    // constant base (e.g. 0x302B9000) masks to a physical page (0x102B9000) that
+    // d3d12_shared_memory backs + registers on first sample (log line
+    // "NUI depth surface backed + registered for runtime fill"). Two things must
+    // hold every frame for the silhouette to render:
+    //  (1) it must carry the SAME segmented, color-space depth+player the type-4
+    //      stream expects (filling it with raw full-room depth was wrong), and
+    //  (2) it must be invalidated so the GPU texture cache re-uploads it. The
+    //      host fills it through the writable physical alias (TranslatePhysical),
+    //      which never page-faults, so the normal guest-CPU-write watch never
+    //      fires and the GPU copy froze on the first (empty) upload -> black.
     const uint32_t title_depth_addr = memory->nui_title_depth_surface_addr();
     if (title_depth_addr &&
         memory->nui_title_depth_surface_size() >= stride_size) {
       if (auto* title = memory->TranslatePhysical<uint8_t*>(title_depth_addr)) {
+        const bool have_color_space =
+            latest_depth_color_space_valid_.load(std::memory_order_relaxed) &&
+            latest_depth_color_space_.size() ==
+                kNuiDepthWidth * kNuiDepthHeight;
         for (uint32_t y = 0; y < kNuiDepthHeight; ++y) {
           uint8_t* title_row = title + y * stride_width * sizeof(uint16_t);
           std::memset(title_row, 0, stride_width * sizeof(uint16_t));
           for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
-            const uint16_t packed = latest_depth_[y * kNuiDepthWidth + x];
+            const uint16_t packed =
+                have_color_space
+                    ? latest_depth_color_space_[y * kNuiDepthWidth + x]
+                    : latest_depth_[y * kNuiDepthWidth + x];
             title_row[x * 2] = static_cast<uint8_t>(packed >> 8);
             title_row[x * 2 + 1] = static_cast<uint8_t>(packed & 0xFF);
           }
         }
+      }
+      // title_depth_addr is already a physical guest address (< 0x20000000), so
+      // NotifyGpuMemoryWritten -> GetPhysicalAddress returns it unchanged and
+      // invalidates the EXACT page the GPU samples, forcing a per-frame
+      // re-upload. (Invalidating the 0x30xxxxxx virtual buffers instead, as the
+      // prior fix did, mis-translated to the wrong physical page and never
+      // touched this surface -> the texture stayed at its first empty upload.)
+      NotifyGpuMemoryWritten(title_depth_addr, stride_size);
+      // Diagnostic: prove the surface is filled + invalidated, and how many
+      // player pixels reached it, so the live log shows the GPU silhouette
+      // texture refreshing instead of freezing on upload #1.
+      static std::atomic<uint32_t> title_fill_log{0};
+      const uint32_t tfn =
+          title_fill_log.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (tfn <= 4 || tfn % 300 == 0) {
+        uint32_t player_px = 0;
+        if (latest_depth_color_space_valid_.load(std::memory_order_relaxed) &&
+            latest_depth_color_space_.size() ==
+                kNuiDepthWidth * kNuiDepthHeight) {
+          for (uint16_t v : latest_depth_color_space_) {
+            if (v & kNuiImagePlayerIndexMask) ++player_px;
+          }
+        }
+        XELOGI(
+            "NUI title depth surface fill #{}: phys={:08X} size={:X} "
+            "color_space_player_px={}",
+            tfn, title_depth_addr, stride_size, player_px);
       }
     }
     // Dense 640x480 / 1280-pitch depth+player buffer for the Just Dance 2019
@@ -2243,6 +2622,77 @@ class KinectV1SkeletonRuntime {
             }
             row[x * 2] = static_cast<uint8_t>(v >> 8);
             row[x * 2 + 1] = static_cast<uint8_t>(v & 0xFF);
+          }
+        }
+        // JD4 PUSH camera model: copy this freshly built 640x480 depth+player
+        // silhouette into every physical buffer JD4 registered via _NUICAM 0x05.
+        // JD4 never calls the pull-fetch path (0x1004/0x1402), so without this
+        // it receives no camera/depth and never shows the player. The same frame
+        // is written to all (triple) buffers so it doesn't matter which one JD4
+        // treats as current. No buffers are registered for any other title, so
+        // this loop is a no-op everywhere else.
+        const uint32_t jd4_count =
+            jd4_depth_buffer_count_.load(std::memory_order_acquire);
+        // DC3's type-4 push buffers are DEPTH_AND_PLAYER_INDEX_IN_COLOR_SPACE, so
+        // build a 640x480 COLOR-SPACE depth (parallax-mapped to the colour
+        // camera) from latest_depth_color_space_ (320x240, segmented), instead of
+        // the raw depth-camera-space d640 (which JD2019 wants). DC3 references and
+        // CPU-reads these buffers (proven by the buffer-ref scan), so the body
+        // pixels must land at colour-space positions or the silhouette is empty.
+        const uint8_t* push_src = d640;
+        const bool dc3_cs =
+            jd4_count &&
+            cvars::xam_nui_dc3_camera_dispatch &&
+            latest_depth_color_space_valid_.load(std::memory_order_relaxed) &&
+            latest_depth_color_space_.size() == kNuiDepthWidth * kNuiDepthHeight;
+        if (dc3_cs) {
+          if (dc3_cs640_.size() != kBigBytes) {
+            dc3_cs640_.assign(kBigBytes, 0);
+          }
+          for (uint32_t y = 0; y < kBigH; ++y) {
+            uint8_t* row = dc3_cs640_.data() + y * kBigW * sizeof(uint16_t);
+            const uint32_t sy = y >> 1;
+            for (uint32_t x = 0; x < kBigW; ++x) {
+              const uint16_t v =
+                  latest_depth_color_space_[sy * kNuiDepthWidth + (x >> 1)];
+              row[x * 2] = static_cast<uint8_t>(v >> 8);
+              row[x * 2 + 1] = static_cast<uint8_t>(v & 0xFF);
+            }
+          }
+          push_src = dc3_cs640_.data();
+        }
+        uint32_t filled = 0;
+        for (uint32_t i = 0; i < jd4_count; ++i) {
+          const uint32_t phys =
+              jd4_depth_buffers_[i].load(std::memory_order_relaxed);
+          if (!phys) {
+            continue;
+          }
+          auto* jd4_heap = memory->LookupHeap(phys);
+          if (!jd4_heap || jd4_heap != memory->LookupHeap(phys + kBigBytes - 1)) {
+            continue;  // not a committed range; skip rather than fault
+          }
+          if (auto* jd4_dst = memory->TranslateVirtual<uint8_t*>(phys)) {
+            std::memcpy(jd4_dst, push_src, kBigBytes);
+            ++filled;
+          }
+        }
+        // PROBE: confirm the DC3 push buffers (0xBDF00000...) actually get the
+        // segmented depth each frame (non-zero player pixels in the source d640).
+        if (jd4_count) {
+          static std::atomic<uint32_t> filln{0};
+          const uint32_t fc = filln.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (fc <= 4 || fc % 300 == 0) {
+            uint32_t nz = 0;
+            for (uint32_t p = 0; p < kBigBytes; p += 2) {
+              if (d640[p] || d640[p + 1]) ++nz;
+            }
+            XELOGI(
+                "DC3 push-buffer fill #{}: count={} filled={} buf0={:08X} "
+                "nonzero_px={}/{}",
+                fc, jd4_count, filled,
+                jd4_depth_buffers_[0].load(std::memory_order_relaxed), nz,
+                kBigBytes / 2);
           }
         }
       }
@@ -2302,6 +2752,12 @@ class KinectV1SkeletonRuntime {
         }
       }
     }
+    // NOTE: the GPU-sampled silhouette texture is the physical title surface
+    // invalidated above (NotifyGpuMemoryWritten(title_depth_addr)). The
+    // 0x30xxxxxx SystemHeapAlloc'd buffers below are filled for CPU/LockRect
+    // consumers and other titles, but the GPU never samples them directly
+    // (their fetch base masks to the physical surface), so they need no GPU
+    // invalidation here.
     latest_depth_timestamp_.store(
         pending_depth_timestamp_.load(std::memory_order_relaxed),
         std::memory_order_relaxed);
@@ -2313,6 +2769,9 @@ class KinectV1SkeletonRuntime {
     // Drive JD2019's silhouette dispatcher with this freshly published depth
     // frame (self-gated; a no-op for every other title).
     SignalJd2019CameraDepthEvent(memory);
+    // Same for DC3's push camera dispatcher (opt-in cvar + title-gated +
+    // self-guarded; no-op for every other title or until DC3's dispatcher is up).
+    SignalDc3CameraDepthEvent(memory);
   }
 
   static void CopyColorWithViewArea(const std::vector<uint8_t>& source,
@@ -2528,6 +2987,65 @@ class KinectV1SkeletonRuntime {
     NotifyGpuMemoryWritten(addr, kNuiColorWidth * kNuiColorHeight * 4);
     if (yuv_addr) {
       NotifyGpuMemoryWritten(yuv_addr, kNuiColorWidth * kNuiColorHeight * 2);
+    }
+    // Mirror the UYVY colour into the title's GPU-sampled colour surface: the
+    // colour fetch base (0x301A3xxx) masks to a physical page (0x101A3xxx) that
+    // d3d12_shared_memory backs + registers (log "NUI color surface backed").
+    // THAT physical page is what the camera shader samples, not the
+    // SystemHeapAlloc'd yuv buffer, so it must be filled + invalidated here or
+    // the colour camera stays black (was: "Invalid upload range 000101A3").
+    const uint32_t title_color_addr = memory->nui_title_color_surface_addr();
+    const uint32_t yuv_bytes = kNuiColorHeight * kNuiD3DColorYuvPitch;
+    if (yuv_dst && title_color_addr &&
+        memory->nui_title_color_surface_size() >= yuv_bytes) {
+      if (auto* title_color =
+              memory->TranslatePhysical<uint8_t*>(title_color_addr)) {
+        std::memcpy(title_color, yuv_dst, yuv_bytes);
+      }
+      NotifyGpuMemoryWritten(title_color_addr, yuv_bytes);
+      static std::atomic<uint32_t> title_color_log{0};
+      const uint32_t tcn =
+          title_color_log.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (tcn <= 4 || tcn % 300 == 0) {
+        XELOGI("NUI title color surface fill #{}: phys={:08X} size={:X}", tcn,
+               title_color_addr, yuv_bytes);
+      }
+    }
+    // Fill DC3's registered type-2 (NUI_IMAGE_TYPE_COLOR_YUV) push buffers with
+    // the live YUV camera. PROVEN: DC3's silhouette descriptor (ctx+0x80)
+    // references a COLOUR buffer (e.g. 0xBDD30000) AND a depth buffer
+    // (0xBDF00000); the silhouette is the colour camera masked by the
+    // depth/player index. We filled depth but never colour -> empty silhouette.
+    // Same 640x480 UYVY / 1280-pitch layout as yuv_dst (0x96000 bytes).
+    if (yuv_dst) {
+      const uint32_t color_count =
+          jd4_color_buffer_count_.load(std::memory_order_acquire);
+      uint32_t cfilled = 0;
+      for (uint32_t i = 0; i < color_count; ++i) {
+        const uint32_t phys =
+            jd4_color_buffers_[i].load(std::memory_order_relaxed);
+        if (!phys) {
+          continue;
+        }
+        auto* heap = memory->LookupHeap(phys);
+        if (!heap || heap != memory->LookupHeap(phys + yuv_bytes - 1)) {
+          continue;
+        }
+        if (auto* dst = memory->TranslateVirtual<uint8_t*>(phys)) {
+          std::memcpy(dst, yuv_dst, yuv_bytes);
+          ++cfilled;
+        }
+      }
+      if (color_count) {
+        static std::atomic<uint32_t> ccn{0};
+        const uint32_t c = ccn.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 4 || c % 300 == 0) {
+          XELOGI(
+              "DC3 color push-buffer fill #{}: count={} filled={} buf0={:08X}",
+              c, color_count, cfilled,
+              jd4_color_buffers_[0].load(std::memory_order_relaxed));
+        }
+      }
     }
     latest_color_timestamp_.store(
         pending_color_timestamp_.load(std::memory_order_relaxed),
@@ -3149,6 +3667,29 @@ class KinectV1SkeletonRuntime {
   // Persistent JD2019 NUI transfer descriptor synthesized into device+0xA0.
   std::atomic<uint32_t> jd2019_transfer_desc_addr_ = 0;
   std::atomic<uint32_t> jd2019_desc_timestamp_ = 0;
+  // DC3 push-camera frame-delivery dispatch: a dedicated guest-context thread
+  // that calls DC3's _NUICAM depth callback (0x829CE1C0) when woken per frame.
+  object_ref<XHostThread> dc3_dispatch_thread_;
+  std::atomic<bool> dc3_dispatch_running_{false};
+  std::atomic<uint32_t> dc3_frame_pending_{0};
+  std::atomic<uint32_t> dc3_callback_r3_{0};
+  std::atomic<uint32_t> dc3_callback_desc_{0};
+  std::atomic<uint32_t> dc3_color_r3_{0};
+  std::atomic<uint32_t> dc3_color_desc_{0};
+  std::vector<uint8_t> dc3_cs640_;  // 640x480 color-space depth for DC3 push bufs
+  std::mutex dc3_dispatch_mutex_;
+  std::condition_variable dc3_dispatch_cond_;
+  // JD4 (555308B5) drives the camera with a PUSH model: it registers physical
+  // frame buffers via _NUICAM opcode 0x05 and never calls the pull-fetch path
+  // (0x1004/0x1402), so the host must fill those buffers itself. These hold the
+  // type-4 (640x480x16bpp depth+player = the silhouette, 0x96000 bytes) targets
+  // JD4 registers (it triple-buffers). The depth pump copies the freshly built
+  // silhouette into each one every frame.
+  static constexpr uint32_t kJd4MaxCameraBuffers = 4;
+  std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers> jd4_depth_buffers_{};
+  std::atomic<uint32_t> jd4_depth_buffer_count_ = 0;
+  std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers> jd4_color_buffers_{};
+  std::atomic<uint32_t> jd4_color_buffer_count_ = 0;
   mutable std::mutex latest_color_mutex_;
   std::vector<uint8_t> latest_color_;
   std::atomic_bool latest_color_valid_ = false;
@@ -3376,6 +3917,16 @@ uint32_t GetNuiMini128GuestAddress() {
   }
 #endif
   return 0;
+}
+
+void RegisterJd4CameraBuffer(uint32_t type, uint32_t phys_addr, uint32_t size) {
+#if XE_PLATFORM_WIN32
+  GetKinectV1SkeletonRuntime().RegisterJd4CameraBuffer(type, phys_addr, size);
+#else
+  (void)type;
+  (void)phys_addr;
+  (void)size;
+#endif
 }
 
 uint32_t GetNuiMiniDepthGuestAddress() {
@@ -4356,6 +4907,26 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
         request_words[2], request_words[3]);
   }
 
+  // PROBE: DC3 polls cmd 0x1410 ~1264x (its per-frame stream read; caller
+  // 0x829CCF94 builds a request with key 0x52B5 + stride 0x300). Dump the full
+  // request so we can map the depth-delivery protocol (and later fill the reply
+  // with our buffer). Also re-dump AFTER, to see which fields the title reads.
+  if (command_value == 0x00001410 && request_address) {
+    uint32_t r[16] = {};
+    if (ReadGuestDwords(request_address, r, 16)) {
+      static std::atomic<uint32_t> n1410{0};
+      const uint32_t c = n1410.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (c <= 6 || c % 600 == 0) {
+        XELOGI(
+            "DC3 0x1410 #{} req[0..7]={:08X} {:08X} {:08X} {:08X} {:08X} "
+            "{:08X} {:08X} {:08X}  [8..15]={:08X} {:08X} {:08X} {:08X} {:08X} "
+            "{:08X} {:08X} {:08X}",
+            c, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9],
+            r[10], r[11], r[12], r[13], r[14], r[15]);
+      }
+    }
+  }
+
   if (command_value == 0x00000006) {
     auto* out = request_address && kernel_state()
                     ? kernel_state()
@@ -4429,6 +5000,32 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
               camera_log, opcode, request_words[0], uint32_t(req[1]),
               uint32_t(req[2]), uint32_t(req[3]));
         }
+        // Push/DMA camera-model diagnostic for JD4 (555308B5) AND DC3
+        // (373307D9). These titles register frame buffers via the _NUICAM
+        // opcodes (0x05/0x18/0x21) and expect the "driver" to fill them, instead
+        // of (only) the pull-fetch path (0x1004/0x1402) we emulate. The args
+        // logged above are just req[1..3]; the buffer pointer/size/type live
+        // deeper (e.g. req[6..8]). Dump req[0..19] so the exact registered
+        // depth-buffer address+size can be mapped before filling it -- without
+        // this the silhouette panel colorizes an all-zero buffer (renders empty).
+        // Log-only, so it cannot affect title state.
+        const uint32_t nuicam_tid = kernel_state()->title_id();
+        if ((nuicam_tid == 0x555308B5u || nuicam_tid == 0x373307D9u) &&
+            (camera_log <= 64 || (camera_log & (camera_log - 1)) == 0)) {
+          uint32_t r[20] = {};
+          if (ReadGuestDwords(request_words[0], r, 20)) {
+            XELOGI(
+                "_NUICAM #{} op={:08X} req={:08X} [0..9]={:08X} {:08X} "
+                "{:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
+                camera_log, opcode, request_words[0], r[0], r[1], r[2], r[3],
+                r[4], r[5], r[6], r[7], r[8], r[9]);
+            XELOGI(
+                "_NUICAM #{} op={:08X} [10..19]={:08X} {:08X} {:08X} {:08X} "
+                "{:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
+                camera_log, opcode, r[10], r[11], r[12], r[13], r[14], r[15],
+                r[16], r[17], r[18], r[19]);
+          }
+        }
         switch (opcode) {
           case 0x00000000:
             // config-count query (nuiGfxInit's first call): report config 4
@@ -4452,10 +5049,42 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
             req[1] = 0x05010000u;
             break;
           case 0x00000005:
-            // per-poll device/stream STATUS: report connected + ready so the
-            // engine's camera state machine keeps advancing.
+            // JD2019: per-poll device/stream STATUS. JD4 (555308B5) AND DC3
+            // (373307D9): this is also the camera frame-BUFFER REGISTRATION -
+            // req[6]=type, req[7]=physical buffer address, req[8]=size. Both use
+            // a PUSH model: they register their own 640x480 buffers (type 4 =
+            // depth+player silhouette, type 2 = colour) and expect the driver to
+            // DMA-fill them, instead of (only) pull-fetching. PROVEN from the
+            // _NUICAM dump: DC3 registers 4 type-4 depth buffers (0xBDF00000,
+            // 0xBDF96000, 0xBE02C000, 0xBE0C2000) + 3 type-2 colour buffers, all
+            // 0x96000 bytes. Capture the type-4 buffers so the host depth pump
+            // fills them each frame -> the silhouette panel gets real depth
+            // instead of an all-zero buffer (which colorized to an empty panel).
+            if (kernel_state()->title_id() == 0x555308B5u ||
+                kernel_state()->title_id() == 0x373307D9u) {
+              RegisterJd4CameraBuffer(uint32_t(req[6]), uint32_t(req[7]),
+                                      uint32_t(req[8]));
+            }
             req[1] = 1u;  // connected
             req[2] = 1u;  // ready / streams available
+            break;
+          case 0x00000024:
+            // EXPERIMENTAL (JD4 555308B5 only). Frame-ready poll: JD4 registers
+            // push buffers via 0x05 then polls 0x24 for a ready frame. Report a
+            // frame ready in a rotating buffer so JD4 starts consuming the
+            // host-filled silhouette. Only touches the request buffer (no other
+            // guest memory) so it cannot corrupt JD4 state; the reply layout is
+            // a best guess - toggle xam_nui_jd4_camera_experiment off if JD4
+            // misbehaves.
+            if (kernel_state()->title_id() == 0x555308B5u &&
+                cvars::xam_nui_jd4_camera_experiment) {
+              static std::atomic<uint32_t> jd4_frame_seq{0};
+              const uint32_t seq =
+                  jd4_frame_seq.fetch_add(1, std::memory_order_relaxed);
+              req[1] = 1u;        // a frame is available
+              req[2] = seq & 3u;  // rotating buffer index 0..3
+              req[3] = seq + 1u;  // frame number
+            }
             break;
           default:
             // Other opcodes acknowledged as success (out[1]=0 -> wrapper >=0).

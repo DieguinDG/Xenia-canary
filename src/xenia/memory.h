@@ -561,6 +561,21 @@ class Memory {
   uint32_t nui_title_depth_surface_size() const {
     return nui_title_depth_surface_size_.load(std::memory_order_relaxed);
   }
+  // Same mechanism as the depth surface, for the NUI COLOR (camera) texture the
+  // title points its colour fetch at. The shared-memory uploader backs the
+  // unmapped physical page and registers it here so PublishColorToGuest fills it
+  // with the live Kinect colour each frame (otherwise the camera feed is black).
+  void SetNuiTitleColorSurface(uint32_t guest_physical_address, uint32_t size) {
+    nui_title_color_surface_addr_.store(guest_physical_address,
+                                        std::memory_order_relaxed);
+    nui_title_color_surface_size_.store(size, std::memory_order_relaxed);
+  }
+  uint32_t nui_title_color_surface_addr() const {
+    return nui_title_color_surface_addr_.load(std::memory_order_relaxed);
+  }
+  uint32_t nui_title_color_surface_size() const {
+    return nui_title_color_surface_size_.load(std::memory_order_relaxed);
+  }
 
   void GetHeapsPageStatsSummary(const BaseHeap* const* provided_heaps,
                                 size_t heaps_count, uint32_t& unreserved_pages,
@@ -597,6 +612,8 @@ class Memory {
 
   std::atomic<uint32_t> nui_title_depth_surface_addr_{0};
   std::atomic<uint32_t> nui_title_depth_surface_size_{0};
+  std::atomic<uint32_t> nui_title_color_surface_addr_{0};
+  std::atomic<uint32_t> nui_title_color_surface_size_{0};
 
   xe::memory::FileMappingHandle mapping_ =
       xe::memory::kFileMappingHandleInvalid;
