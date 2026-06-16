@@ -28,6 +28,7 @@ DECLARE_int32(xam_nui_color_crop_zoom_percent);
 DECLARE_int32(xam_nui_color_view_y_offset);
 DECLARE_int32(xam_nui_color_view_x_offset);
 DECLARE_bool(xam_nui_synthesize_head_for_facecam);
+DECLARE_double(xam_nui_facecam_head_drop);
 DECLARE_int32(xam_nui_log_skeleton_values);
 DECLARE_bool(xam_nui_gravity_from_floor);
 DECLARE_bool(xam_nui_extrapolate_floor_plane);

@@ -52,10 +52,28 @@ DEFINE_bool(xam_nui_synthesize_head_for_facecam, false,
             "fully-tracked and position-only, so most frames carry no joints "
             "and titles (e.g. Just Dance) that centre the colour crop on the "
             "HEAD joint stick on a fixed point. When set, position-only bodies "
-            "are presented as tracked with a head joint inferred above the "
-            "body centre; other joints stay NOT_TRACKED so dance scoring still "
+            "are presented as tracked with HEAD and SHOULDER_CENTER joints "
+            "inferred above the body centre (the title sizes the digital zoom "
+            "from the head<->shoulder span, so both are needed for it to "
+            "magnify); other joints stay NOT_TRACKED so dance scoring still "
             "ignores them. Disable if it disturbs engagement or scoring.",
             "Kernel");
+DEFINE_double(xam_nui_facecam_head_drop, 0.30,
+              "Slide the colour face-cam crop DOWN onto the face. Titles centre "
+              "the thumbnail on the HEAD joint, which sits at the top of the "
+              "head, so the face lands low with empty headroom above (e.g. Just "
+              "Dance). This lowers BOTH the HEAD and SHOULDER_CENTER joints by "
+              "this fraction of the neck length along the neck axis: shifting "
+              "both equally keeps their separation, so the title's zoom "
+              "(|HEAD-SHOULDER|) is UNCHANGED and only the centre moves down "
+              "(lowering the head alone would just zoom in). Self-scaling "
+              "(fraction of the measured neck, not fixed pixels) so it holds at "
+              "any distance/pose, and universal (any head-centred face-cam). "
+              "0.30 centres a typical standing player; raise to drop further, "
+              "lower toward 0 if it overshoots. NOTE: nudges SHOULDER_CENTER, "
+              "part of the scoring reference; Just Dance tolerates it, but set "
+              "0 if it disturbs scoring. 0 = off (raw joints).",
+              "Kernel");
 DEFINE_int32(xam_nui_color_view_y_offset, 0,
              "Vertical pixel bias for the Kinect colour face-follow crop. The "
              "skeleton head joint projects to the top of the head, so the 2x "

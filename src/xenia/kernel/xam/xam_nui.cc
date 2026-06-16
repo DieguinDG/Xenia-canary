@@ -1706,12 +1706,23 @@ class KinectV1SkeletonRuntime {
         continue;
       }
       constexpr uint32_t kHeadJoint = 3;
-      // The position-only continuity joint is intentionally marked inferred.
-      // Never snap the face crop to it: its body-centre estimate can be over
-      // half a frame away from the real head. Hold the last tracked joint
-      // through short gaps instead.
-      if (skeleton.skeleton_position_tracking_state[kHeadJoint] !=
-          kNuiSkeletonTracked) {
+      constexpr int32_t kInferred = 1;  // NUI_SKELETON_POSITION_INFERRED
+      // The SDK's own position-only continuity joint is marked inferred and is
+      // unreliable (its body-centre estimate can be over half a frame from the
+      // real head), so by default only snap the face crop to a TRACKED head.
+      // But when xam_nui_synthesize_head_for_facecam is on, an inferred head is
+      // our deliberate synthesized estimate (body centre + fixed offset) that
+      // exists precisely to keep the crop following through the position-only
+      // frames the real Kinect spends most of its time in. Accept it then, or
+      // the host crop disables itself (view-area valid=0) >90% of the time and
+      // the colour feed never zooms onto the player.
+      const int32_t head_state =
+          skeleton.skeleton_position_tracking_state[kHeadJoint];
+      const bool head_usable =
+          head_state == kNuiSkeletonTracked ||
+          (cvars::xam_nui_synthesize_head_for_facecam &&
+           head_state == kInferred);
+      if (!head_usable) {
         continue;
       }
       int32_t head_color_x = 0;
@@ -3474,6 +3485,50 @@ class KinectV1SkeletonRuntime {
              (st >= 0 && st < 3) ? kNuiJointStateNames[st] : "???", p.x, p.y,
              p.z);
     }
+    // Face-cam framing diagnostic: replicate the title's PlayerHeadImage crop
+    // (centre = HEAD in colour, half-size from |HEAD-SHOULDER_CENTER| at 4:3 x
+    // 0.65, with the title's top/bottom clamp) from the SAME head/shoulder this
+    // dump shows, so the actual thumbnail framing is visible in the log without
+    // changing what the title renders. Reads the (already head-drop-adjusted)
+    // joints, so it reflects exactly what the title crops.
+    {
+      const auto& hp = s.skeleton_positions[3];
+      const auto& sp = s.skeleton_positions[2];
+      // Apply the same head-drop the guest conversion applies, so the logged
+      // crop matches what the title actually renders.
+      const float f_drop =
+          static_cast<float>(cvars::xam_nui_facecam_head_drop);
+      const float vx = f_drop * (hp.x - sp.x);
+      const float vy = f_drop * (hp.y - sp.y);
+      const float vz = f_drop * (hp.z - sp.z);
+      X_NUI_VECTOR4 head_pt{}, sh_pt{};
+      head_pt.x = hp.x - vx; head_pt.y = hp.y - vy; head_pt.z = hp.z - vz;
+      head_pt.w = 1.0f;
+      sh_pt.x = sp.x - vx; sh_pt.y = sp.y - vy; sh_pt.z = sp.z - vz;
+      sh_pt.w = 1.0f;
+      int32_t hcx = 0, hcy = 0, scx = 0, scy = 0;
+      if (GetColorCoordinatesForSkeletonPoint(head_pt, &hcx, &hcy) &&
+          GetColorCoordinatesForSkeletonPoint(sh_pt, &scx, &scy)) {
+        const float kW = static_cast<float>(kNuiColorWidth);
+        const float kH = static_cast<float>(kNuiColorHeight);
+        float cu = hcx / kW, cv = hcy / kH;
+        const float du = (hcx - scx) / kW, dv = (hcy - scy) / kH;
+        float hw = std::sqrt(du * du + dv * dv);
+        float hh = hw * (4.0f / 3.0f);
+        hw *= 0.65f;
+        hh *= 0.65f;
+        bool clamped = false;
+        if (cv - hh < 0.0f) { cv = hh; clamped = true; }
+        else if (cv + hh > 1.0f) { cv = 1.0f - hh; clamped = true; }
+        XELOGI(
+            "NUI-FACECAM head_col=({},{}) shoulder_col=({},{}) of {}x{} -> "
+            "cropV=[{:.0f}..{:.0f}] centreV={:.0f} halfH={:.0f}px clamped={} "
+            "(face sits at the title's HEAD row {})",
+            hcx, hcy, scx, scy, static_cast<int>(kW), static_cast<int>(kH),
+            (cv - hh) * kH, (cv + hh) * kH, cv * kH, hh * kH, clamped ? 1 : 0,
+            hcy);
+      }
+    }
   }
 
   static void WriteGuestVector(X_NUI_VECTOR4& guest_vector,
@@ -3638,25 +3693,88 @@ class KinectV1SkeletonRuntime {
       }
       guest_skeleton.quality_flags = host_skeleton.quality_flags;
       // Face-cam continuity: titles (e.g. Just Dance) centre the colour
-      // thumbnail on the HEAD joint of a FULLY TRACKED body. Host tracking
-      // flickers tracked_count 1<->0, so most frames arrive position-only (no
-      // joints) and the thumbnail sticks on a fixed point. Present a
-      // position-only body as tracked with a head joint inferred from the
-      // reported body centre (~0.70 m above it). Only the head joint is filled;
-      // the rest stay NOT_TRACKED so dance scoring, which needs the full body,
-      // still treats this as a non-scoring skeleton.
+      // thumbnail on the HEAD joint of a FULLY TRACKED body, and size the
+      // digital zoom from the HEAD<->SHOULDER_CENTER distance projected into
+      // colour space (JD_PlayerHeadImage::getClipTextureDataFromBone). Host
+      // tracking flickers tracked_count 1<->0, so most frames arrive
+      // position-only (no joints) and the thumbnail sticks on a fixed point.
+      // Present a position-only body as tracked with HEAD and SHOULDER_CENTER
+      // joints inferred from the reported body centre, matching the standing
+      // reference pose offsets (head ~0.78 m, shoulder-centre ~0.55 m above the
+      // hip-centred body position). Both joints are required: with only HEAD
+      // filled, the title's head<->shoulder span collapses to a near-zero/garbage
+      // shoulder at the origin, so the zoom radius clamps to the full frame and
+      // never magnifies. Only these two joints are filled; the rest stay
+      // NOT_TRACKED so dance scoring, which needs the full body, still treats
+      // this as a non-scoring skeleton.
       if (cvars::xam_nui_synthesize_head_for_facecam && guest_index == 0 &&
           host_skeleton.tracking_state == kNuiSkeletonPositionOnly &&
           host_skeleton.position.z > 1e-4f) {
         guest_skeleton.tracking_state = kNuiSkeletonTracked;
+        constexpr uint32_t kShoulderCenterJoint = 2;
         constexpr uint32_t kHeadJoint = 3;
+        constexpr int32_t kInferred = 1;  // NUI_SKELETON_POSITION_INFERRED
+        // Keep the tuned head height (sets the crop centre); only ADD the
+        // shoulder so the title's zoom radius has a valid second point.
+        constexpr float kHeadAboveBody = 0.70f;
+        // Standing-pose head/shoulder-centre gap (1.78 - 1.55 m); the title
+        // sizes the digital zoom from this span, so it must stay realistic.
+        constexpr float kHeadToShoulder = 0.23f;
         auto& head = guest_skeleton.skeleton_positions[kHeadJoint];
         head.x = host_skeleton.position.x;
-        head.y = host_skeleton.position.y + 0.70f;
+        head.y = host_skeleton.position.y + kHeadAboveBody;
         head.z = host_skeleton.position.z;
         head.w = 1.0f;
-        guest_skeleton.skeleton_position_tracking_state[kHeadJoint] =
-            1;  // NUI_SKELETON_POSITION_INFERRED
+        guest_skeleton.skeleton_position_tracking_state[kHeadJoint] = kInferred;
+        auto& shoulder = guest_skeleton.skeleton_positions[kShoulderCenterJoint];
+        shoulder.x = host_skeleton.position.x;
+        shoulder.y = host_skeleton.position.y + kHeadAboveBody - kHeadToShoulder;
+        shoulder.z = host_skeleton.position.z;
+        shoulder.w = 1.0f;
+        guest_skeleton.skeleton_position_tracking_state[kShoulderCenterJoint] =
+            kInferred;
+      }
+      // Face-cam vertical framing. Titles centre the colour thumbnail on the
+      // HEAD joint, but the Kinect HEAD joint sits at the top of the head, so a
+      // head-centred crop frames the face low with empty headroom above.
+      // Translate the crop DOWN onto the face by lowering BOTH the HEAD and
+      // SHOULDER_CENTER joints by the same vector along the head->shoulder
+      // (neck) axis: shifting both equally preserves their separation, so the
+      // title's zoom radius (|HEAD-SHOULDER|) is UNCHANGED and only the centre
+      // moves. (Lowering the head alone instead shrinks that span, which just
+      // zooms in without translating -- the wrong effect.) The shift is a
+      // fraction of the measured neck length (self-scaling at any distance/
+      // pose), not a fixed pixel offset, and applies to both the real tracked
+      // skeleton and the synthesized one above. Universal (every body with a
+      // usable head+shoulder), not title-specific. NOTE: this nudges the
+      // SHOULDER_CENTER joint, which is part of the scoring body reference;
+      // Just Dance scores arm/hand trajectories and tolerates a small neck-axis
+      // shift, but set the cvar to 0 if it disturbs scoring.
+      if (cvars::xam_nui_facecam_head_drop > 0.0) {
+        constexpr uint32_t kShoulderCenterJoint = 2;
+        constexpr uint32_t kHeadJoint = 3;
+        if (guest_skeleton.skeleton_position_tracking_state[kHeadJoint] != 0 &&
+            guest_skeleton
+                    .skeleton_position_tracking_state[kShoulderCenterJoint] !=
+                0) {
+          auto& head = guest_skeleton.skeleton_positions[kHeadJoint];
+          auto& shoulder = guest_skeleton.skeleton_positions[kShoulderCenterJoint];
+          const float f =
+              static_cast<float>(cvars::xam_nui_facecam_head_drop);
+          const float hx = head.x, hy = head.y, hz = head.z;
+          const float sx = shoulder.x, sy = shoulder.y, sz = shoulder.z;
+          // Shift vector = f * (head - shoulder), i.e. f of the neck length,
+          // pointing up the neck; subtract it from both to slide the pair down.
+          const float vx = f * (hx - sx);
+          const float vy = f * (hy - sy);
+          const float vz = f * (hz - sz);
+          head.x = hx - vx;
+          head.y = hy - vy;
+          head.z = hz - vz;
+          shoulder.x = sx - vx;
+          shoulder.y = sy - vy;
+          shoulder.z = sz - vz;
+        }
       }
       copied[host_index] = true;
     };
