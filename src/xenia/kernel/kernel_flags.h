@@ -14,6 +14,7 @@
 DECLARE_bool(headless);
 DECLARE_bool(log_high_frequency_kernel_calls);
 DECLARE_bool(xam_nui_fake_connected);
+DECLARE_bool(xam_nui_log_voice);
 DECLARE_bool(xam_nui_use_real_kinect);
 DECLARE_string(xam_nui_backend);
 DECLARE_int32(xam_nui_initial_skeleton_wait_ms);
@@ -31,6 +32,7 @@ DECLARE_bool(xam_nui_synthesize_head_for_facecam);
 DECLARE_double(xam_nui_facecam_head_drop);
 DECLARE_int32(xam_nui_log_skeleton_values);
 DECLARE_bool(xam_nui_gravity_from_floor);
+DECLARE_bool(xam_nui_gravity_from_accelerometer);
 DECLARE_bool(xam_nui_extrapolate_floor_plane);
 DECLARE_double(xam_nui_camera_height_meters);
 DECLARE_bool(xam_nui_tilt_complete_notify);

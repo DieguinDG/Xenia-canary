@@ -428,6 +428,21 @@ struct INuiSensor {
   virtual HRESULT STDMETHODCALLTYPE NuiImageFrameGetDepthImagePixelFrameTexture(
       HANDLE stream, void* image_frame, BOOL* near_mode,
       NuiFrameTexture** frame_texture) = 0;
+  // The following three slots are unused by Xenia but MUST be present so that
+  // NuiAccelerometerGetCurrentReading lands on the correct vtable index for the
+  // Kinect v1.8 SDK INuiSensor (see SDK NuiSensor.h). Pointer parameters are
+  // left opaque (void**) because we never call these.
+  virtual HRESULT STDMETHODCALLTYPE NuiGetColorCameraSettings(
+      void** camera_settings) = 0;
+  virtual BOOL STDMETHODCALLTYPE NuiGetForceInfraredEmitterOff() = 0;
+  virtual HRESULT STDMETHODCALLTYPE NuiSetForceInfraredEmitterOff(
+      BOOL force_off) = 0;
+  // Reads the sensor's 3-axis accelerometer: the true gravity-down vector in
+  // camera space (+Y up, +Z forward), ~(0,-1,0) when level, independent of the
+  // tilt motor, the elevation lock, and whether a body is tracked. This is the
+  // physical "which way is down" the real Xbox runtime uses to level skeletons.
+  virtual HRESULT STDMETHODCALLTYPE NuiAccelerometerGetCurrentReading(
+      NuiVector4* reading) = 0;
 };
 
 class KinectV1SkeletonRuntime {
@@ -900,6 +915,66 @@ class KinectV1SkeletonRuntime {
       *angle = sdk_angle;
     }
     return hr;
+  }
+
+  // Reads the physical gravity-up unit vector from the sensor accelerometer
+  // (camera space, +Y up). Unlike the tilt motor angle, this reflects the real
+  // mounted orientation regardless of the elevation lock or commanded angle, so
+  // it tracks the sensor being physically re-aimed. Only available through the
+  // COM sensor interface; the legacy C-export fallback has no accelerometer.
+  bool ReadAccelerometerUp(float out_up[3]) {
+    if (!cvars::xam_nui_gravity_from_accelerometer) {
+      return false;
+    }
+    if (!EnsureStarted()) {
+      return false;
+    }
+    NuiVector4 reading = {0.0f, 0.0f, 0.0f, 0.0f};
+    HRESULT hr = E_FAIL;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!sensor_) {
+        if (!accel_diag_logged_.exchange(true, std::memory_order_relaxed)) {
+          XELOGW(
+              "Kinect accelerometer unavailable: no COM sensor interface "
+              "(legacy C-export path) -> gravity falls back to floor plane");
+        }
+        return false;
+      }
+      hr = sensor_->NuiAccelerometerGetCurrentReading(&reading);
+    }
+    if (FAILED(hr)) {
+      if (!accel_diag_logged_.exchange(true, std::memory_order_relaxed)) {
+        XELOGW(
+            "Kinect NuiAccelerometerGetCurrentReading failed: hr={:08X} -> "
+            "gravity falls back to floor plane",
+            static_cast<uint32_t>(hr));
+      }
+      return false;
+    }
+    // The reading points along gravity (down); the up vector is its negation.
+    const float dx = reading.x, dy = reading.y, dz = reading.z;
+    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 0.5f || len > 2.0f) {
+      // Magnitude should be ~1 g at rest; reject implausible / transient reads
+      // (e.g. the sensor being bumped) so a jolt cannot corrupt the up vector.
+      return false;
+    }
+    out_up[0] = -dx / len;
+    out_up[1] = -dy / len;
+    out_up[2] = -dz / len;
+    if (!accel_diag_logged_.exchange(true, std::memory_order_relaxed)) {
+      const float tilt =
+          std::atan2(std::sqrt(out_up[0] * out_up[0] + out_up[2] * out_up[2]),
+                     out_up[1]) *
+          57.2957795f;
+      XELOGI(
+          "Kinect accelerometer online: raw=({:.3f},{:.3f},{:.3f}) "
+          "up=({:.3f},{:.3f},{:.3f}) tilt={:.1f}deg (now driving "
+          "vNormalToGravity for skeleton leveling)",
+          dx, dy, dz, out_up[0], out_up[1], out_up[2], tilt);
+    }
+    return true;
   }
 
   HRESULT SetElevationAngle(int32_t angle) {
@@ -3464,13 +3539,36 @@ class KinectV1SkeletonRuntime {
         gravity_up_valid_
             ? std::acos(std::clamp(goy, -1.0f, 1.0f)) * 57.29578f
             : 0.0f;
+    // grav_src tells which source actually drove grav_out this frame: floor =
+    // the measured floor-plane normal, held = the previous floor-derived normal
+    // held across a dropout, ACCEL/extrap = startup fallback, sdk = SDK gravity.
+    const bool accel_v = accel_up_valid_.load(std::memory_order_relaxed);
+    const bool floor_present =
+        std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z) >= 1e-3f;
+    const bool sdk_gravity = std::fabs(g.x) > 1e-6f ||
+                             std::fabs(g.y) > 1e-6f ||
+                             std::fabs(g.z) > 1e-6f;
+    const char* grav_src =
+        sdk_gravity
+            ? "sdk"
+            : (floor_present && cvars::xam_nui_gravity_from_floor)
+                  ? "floor"
+                  : gravity_up_valid_
+                        ? "held"
+                        : (cvars::xam_nui_gravity_from_accelerometer && accel_v)
+                              ? "ACCEL"
+                              : "extrap";
     XELOGI(
         "NUI-VALUES f#{}: id={} state={} center=({:.3f},{:.3f},{:.3f}) "
         "sdk_grav=({:.3f},{:.3f},{:.3f},{:.3f}) grav_out=({:.3f},{:.3f},{:.3f}) "
+        "grav_src={} accel_up=({:.3f},{:.3f},{:.3f}) "
         "tilt={:.1f}deg floor=({:.3f},{:.3f},{:.3f},{:.3f}) head_dpos={:.4f}m "
         "perframe_jitter[min={:.4f} avg={:.4f} max={:.4f}]m n={} quality={:08X}",
         published, s.tracking_id, s.tracking_state, s.position.x, s.position.y,
-        s.position.z, g.x, g.y, g.z, g.w, gox, goy, goz, tilt_deg, f.x, f.y, f.z,
+        s.position.z, g.x, g.y, g.z, g.w, gox, goy, goz, grav_src,
+        accel_up_x_.load(std::memory_order_relaxed),
+        accel_up_y_.load(std::memory_order_relaxed),
+        accel_up_z_.load(std::memory_order_relaxed), tilt_deg, f.x, f.y, f.z,
         f.w, head_jitter, jitter_min_, jit_avg, jitter_max_, jitter_count_,
         s.quality_flags);
     jitter_sum_ = 0.0;
@@ -3559,10 +3657,17 @@ class KinectV1SkeletonRuntime {
     // is non-zero and is always passed through untouched, so gameplay scoring
     // (gravity-from-floor leveling below) is unaffected.
     NuiVector4 effective_floor = host_frame.floor_clip_plane;
+    // True only when the SDK gave a real measured floor plane (a body is
+    // tracked). That plane is the ground truth for which way is up in the room
+    // and is the preferred leveling source for scoring; the accelerometer (a
+    // coarser sensor with a few degrees of roll bias) and the extrapolated
+    // plane are only used when no real plane is available.
+    bool floor_is_real = false;
     {
       const float fl = std::sqrt(effective_floor.x * effective_floor.x +
                                  effective_floor.y * effective_floor.y +
                                  effective_floor.z * effective_floor.z);
+      floor_is_real = fl >= 1e-3f;
       if (fl < 1e-3f && cvars::xam_nui_extrapolate_floor_plane) {
         // Kinect camera space: +Y up, +Z forward. The floor's up-normal at a
         // signed elevation angle a (a < 0 looks down) is (0, cos a, sin a); the
@@ -3602,11 +3707,15 @@ class KinectV1SkeletonRuntime {
     // almost always leaves it zero. Handing the title a flat (0,1,0) when the
     // camera is tilted makes NuiTransformMatrixLevel the identity, so the
     // skeleton is never un-tilted and every pose is rotated by the camera tilt
-    // -> correctly performed dance moves score wrong. The Kinect floor clip
-    // plane normal IS the gravity-up direction in camera space, so derive
-    // vNormalToGravity from it (low-pass smoothed, last valid held across the
-    // frames where the SDK drops the floor plane). Titles average this anyway
-    // (update rate 0.95), so the small residual floor-normal noise is harmless.
+    // -> correctly performed dance moves score wrong. The source priority for
+    // the up vector is: (1) the SDK's real measured floor clip plane normal --
+    // ground truth for the room's up, available whenever a body is tracked,
+    // i.e. always during scoring, and it re-fits live as the camera is moved;
+    // (2) the last measured floor-derived up vector held across frame dropouts;
+    // (3) startup-only accelerometer / extrapolated-plane fallback before any
+    // measured floor has been seen. The accelerometer is deliberately kept out
+    // of the live scoring path: its roll axis can carry a few degrees of bias,
+    // while the measured floor plane was the known-good DC1/DC3 score fix.
     {
       const float gx = host_frame.normal_to_gravity.x;
       const float gy = host_frame.normal_to_gravity.y;
@@ -3615,25 +3724,68 @@ class KinectV1SkeletonRuntime {
                                 std::fabs(gy) < 1e-6f && std::fabs(gz) < 1e-6f;
       if (!gravity_zero) {
         // SDK supplied a real gravity vector; trust it (already copied above).
-      } else if (cvars::xam_nui_gravity_from_floor) {
-        const float fx = effective_floor.x;
-        const float fy = effective_floor.y;
-        const float fz = effective_floor.z;
-        const float len = std::sqrt(fx * fx + fy * fy + fz * fz);
-        if (len > 1e-3f) {
-          // Fresh floor plane this frame: normalise and low-pass into the held
-          // up vector so the leveling rotation does not jitter frame to frame.
-          const float nx = fx / len, ny = fy / len, nz = fz / len;
+      } else if (cvars::xam_nui_gravity_from_accelerometer ||
+                 cvars::xam_nui_gravity_from_floor) {
+        // Pick the raw up-normal for this frame. During scoring, only a real
+        // measured floor plane may move the held normal; if the SDK drops the
+        // floor for a frame, keep the last known-good floor vector instead of
+        // drifting toward accelerometer or virtual-tilt bias.
+        float rnx = 0.0f, rny = 0.0f, rnz = 0.0f;
+        bool have_raw = false;
+        // 1) A real measured floor plane (body tracked) is ground truth for the
+        //    room's up direction and the most accurate leveling source, so it
+        //    wins whenever present. This is the path scoring takes, and it
+        //    already follows the camera being moved (the SDK re-fits the plane
+        //    from the live depth view each frame).
+        if (floor_is_real && cvars::xam_nui_gravity_from_floor) {
+          const float fx = effective_floor.x;
+          const float fy = effective_floor.y;
+          const float fz = effective_floor.z;
+          const float len = std::sqrt(fx * fx + fy * fy + fz * fz);
+          if (len > 1e-3f) {
+            rnx = fx / len;
+            rny = fy / len;
+            rnz = fz / len;
+            have_raw = true;
+          }
+        }
+        // 2) Startup fallback only: before any measured floor has seeded the
+        //    held normal, optionally use the accelerometer.
+        if (!have_raw && !gravity_up_valid_ &&
+            cvars::xam_nui_gravity_from_accelerometer &&
+            accel_up_valid_.load(std::memory_order_relaxed)) {
+          rnx = accel_up_x_.load(std::memory_order_relaxed);
+          rny = accel_up_y_.load(std::memory_order_relaxed);
+          rnz = accel_up_z_.load(std::memory_order_relaxed);
+          have_raw = (rnx * rnx + rny * rny + rnz * rnz) > 1e-6f;
+        }
+        // 3) Startup last resort: the extrapolated floor plane.
+        if (!have_raw && !gravity_up_valid_ &&
+            cvars::xam_nui_gravity_from_floor) {
+          const float fx = effective_floor.x;
+          const float fy = effective_floor.y;
+          const float fz = effective_floor.z;
+          const float len = std::sqrt(fx * fx + fy * fy + fz * fz);
+          if (len > 1e-3f) {
+            rnx = fx / len;
+            rny = fy / len;
+            rnz = fz / len;
+            have_raw = true;
+          }
+        }
+        if (have_raw) {
+          // Low-pass the chosen normal into the held up vector so the leveling
+          // rotation does not jitter frame to frame.
           if (!gravity_up_valid_) {
-            gravity_up_[0] = nx;
-            gravity_up_[1] = ny;
-            gravity_up_[2] = nz;
+            gravity_up_[0] = rnx;
+            gravity_up_[1] = rny;
+            gravity_up_[2] = rnz;
             gravity_up_valid_ = true;
           } else {
             constexpr float kAlpha = 0.1f;  // host-side pre-smoothing
-            gravity_up_[0] += (nx - gravity_up_[0]) * kAlpha;
-            gravity_up_[1] += (ny - gravity_up_[1]) * kAlpha;
-            gravity_up_[2] += (nz - gravity_up_[2]) * kAlpha;
+            gravity_up_[0] += (rnx - gravity_up_[0]) * kAlpha;
+            gravity_up_[1] += (rny - gravity_up_[1]) * kAlpha;
+            gravity_up_[2] += (rnz - gravity_up_[2]) * kAlpha;
           }
         }
         if (gravity_up_valid_) {
@@ -3648,7 +3800,7 @@ class KinectV1SkeletonRuntime {
           guest_frame->normal_to_gravity.z = gravity_up_[2] * inv;
           guest_frame->normal_to_gravity.w = 0.0f;
         } else {
-          // No floor plane seen yet; flat up until the SDK reports one.
+          // No gravity source seen yet; flat up until one becomes available.
           guest_frame->normal_to_gravity.x = 0.0f;
           guest_frame->normal_to_gravity.y = 1.0f;
           guest_frame->normal_to_gravity.z = 0.0f;
@@ -3707,9 +3859,11 @@ class KinectV1SkeletonRuntime {
       // never magnifies. Only these two joints are filled; the rest stay
       // NOT_TRACKED so dance scoring, which needs the full body, still treats
       // this as a non-scoring skeleton.
+      bool synthesized_facecam_body = false;
       if (cvars::xam_nui_synthesize_head_for_facecam && guest_index == 0 &&
           host_skeleton.tracking_state == kNuiSkeletonPositionOnly &&
           host_skeleton.position.z > 1e-4f) {
+        synthesized_facecam_body = true;
         guest_skeleton.tracking_state = kNuiSkeletonTracked;
         constexpr uint32_t kShoulderCenterJoint = 2;
         constexpr uint32_t kHeadJoint = 3;
@@ -3734,23 +3888,12 @@ class KinectV1SkeletonRuntime {
         guest_skeleton.skeleton_position_tracking_state[kShoulderCenterJoint] =
             kInferred;
       }
-      // Face-cam vertical framing. Titles centre the colour thumbnail on the
-      // HEAD joint, but the Kinect HEAD joint sits at the top of the head, so a
-      // head-centred crop frames the face low with empty headroom above.
-      // Translate the crop DOWN onto the face by lowering BOTH the HEAD and
-      // SHOULDER_CENTER joints by the same vector along the head->shoulder
-      // (neck) axis: shifting both equally preserves their separation, so the
-      // title's zoom radius (|HEAD-SHOULDER|) is UNCHANGED and only the centre
-      // moves. (Lowering the head alone instead shrinks that span, which just
-      // zooms in without translating -- the wrong effect.) The shift is a
-      // fraction of the measured neck length (self-scaling at any distance/
-      // pose), not a fixed pixel offset, and applies to both the real tracked
-      // skeleton and the synthesized one above. Universal (every body with a
-      // usable head+shoulder), not title-specific. NOTE: this nudges the
-      // SHOULDER_CENTER joint, which is part of the scoring body reference;
-      // Just Dance scores arm/hand trajectories and tolerates a small neck-axis
-      // shift, but set the cvar to 0 if it disturbs scoring.
-      if (cvars::xam_nui_facecam_head_drop > 0.0) {
+      // Face-cam vertical framing for synthesized continuity bodies only. Do
+      // not move real tracked HEAD/SHOULDER_CENTER joints: titles use those in
+      // their leveled scoring pose, and the DC1/DC3 score fix depends on the
+      // skeleton remaining raw apart from vNormalToGravity.
+      if (synthesized_facecam_body &&
+          cvars::xam_nui_facecam_head_drop > 0.0) {
         constexpr uint32_t kShoulderCenterJoint = 2;
         constexpr uint32_t kHeadJoint = 3;
         if (guest_skeleton.skeleton_position_tracking_state[kHeadJoint] != 0 &&
@@ -3860,6 +4003,18 @@ class KinectV1SkeletonRuntime {
           if (SUCCEEDED(GetElevationAngle(&motor_angle))) {
             last_elevation_angle_.store(motor_angle,
                                         std::memory_order_relaxed);
+          }
+          // Refresh the physical gravity-up from the accelerometer at the same
+          // ~1 Hz cadence so the skeleton leveling tracks the sensor's true
+          // orientation even when the tilt motor is locked / reporting a
+          // virtual angle. Holds the last good reading on a failed/rejected
+          // sample.
+          float up[3];
+          if (ReadAccelerometerUp(up)) {
+            accel_up_x_.store(up[0], std::memory_order_relaxed);
+            accel_up_y_.store(up[1], std::memory_order_relaxed);
+            accel_up_z_.store(up[2], std::memory_order_relaxed);
+            accel_up_valid_.store(true, std::memory_order_relaxed);
           }
         }
         const bool skeleton_updated =
@@ -4108,6 +4263,17 @@ class KinectV1SkeletonRuntime {
   // unmoved motor. Cleared (default) means "report the real mounted angle".
   std::atomic<bool> elevation_virtual_valid_{false};
   std::atomic<bool> floor_extrapolation_logged_{false};
+  // Physical gravity-up unit vector from the sensor accelerometer, refreshed by
+  // the skeleton poller. This is the live "which way is down" used to level the
+  // skeleton for scoring; it follows the sensor being physically re-aimed,
+  // which the (possibly locked / virtual) tilt motor angle does not.
+  std::atomic<float> accel_up_x_{0.0f};
+  std::atomic<float> accel_up_y_{1.0f};
+  std::atomic<float> accel_up_z_{0.0f};
+  std::atomic<bool> accel_up_valid_{false};
+  // One-shot guard so the accelerometer status (online + value, or why it is
+  // unavailable) is logged exactly once instead of every poll.
+  std::atomic<bool> accel_diag_logged_{false};
   // JD4 (555308B5) drives the camera with a PUSH model: it registers physical
   // frame buffers via _NUICAM opcode 0x05 and never calls the pull-fetch path
   // (0x1004/0x1402), so the host must fill those buffers itself. These hold the

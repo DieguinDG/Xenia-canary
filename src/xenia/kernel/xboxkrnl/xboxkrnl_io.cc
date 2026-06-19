@@ -674,7 +674,14 @@ dword_result_t NtDeviceIoControlFile_entry(
   // Called by XMountUtilityDrive cache-mounting code
   // (checks if the returned values look valid, values below seem to pass the
   // checks)
-  constexpr uint32_t cache_size = 0xFF000;
+  //
+  // Size of the emulated HDD title cache partition (\Device\Harddisk0\Cache*).
+  // JD2019 formats this partition as FATX for its Autodance video buffer and
+  // refuses Autodance (TRC_AUTODANCEREQUIRESHDD) if the cache is too small, so
+  // this must report a generous size (~512 MiB). MUST stay consistent with the
+  // volume size reported by NullDevice (total_allocation_units *
+  // sectors_per_allocation_unit * bytes_per_sector in null_device.h).
+  constexpr uint32_t cache_size = 0x20000000;  // 512 MiB
 
   if (io_control_code == X_IOCTL_DISK_GET_DRIVE_GEOMETRY) {
     if (output_buffer_len < 0x8) {

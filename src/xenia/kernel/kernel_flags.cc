@@ -17,6 +17,11 @@ DEFINE_bool(log_high_frequency_kernel_calls, false,
 DEFINE_bool(xam_nui_fake_connected, false,
             "Expose a synthetic connected Kinect/NUI device to titles.",
             "Kernel");
+DEFINE_bool(xam_nui_log_voice, false,
+            "Log XamVoice mic-array calls (args + pointed-to memory) so the "
+            "in-guest NuiAudio/NuiSpeech mic-array ABI can be captured from a "
+            "running title. Diagnostic for the Kinect voice-command pipeline.",
+            "Kernel");
 DEFINE_bool(xam_nui_use_real_kinect, false,
             "Use the Windows Kinect v1 SDK as the XAM NUI device backend.",
             "Kernel");
@@ -58,21 +63,14 @@ DEFINE_bool(xam_nui_synthesize_head_for_facecam, false,
             "magnify); other joints stay NOT_TRACKED so dance scoring still "
             "ignores them. Disable if it disturbs engagement or scoring.",
             "Kernel");
-DEFINE_double(xam_nui_facecam_head_drop, 0.30,
+DEFINE_double(xam_nui_facecam_head_drop, 0.0,
               "Slide the colour face-cam crop DOWN onto the face. Titles centre "
               "the thumbnail on the HEAD joint, which sits at the top of the "
-              "head, so the face lands low with empty headroom above (e.g. Just "
-              "Dance). This lowers BOTH the HEAD and SHOULDER_CENTER joints by "
-              "this fraction of the neck length along the neck axis: shifting "
-              "both equally keeps their separation, so the title's zoom "
-              "(|HEAD-SHOULDER|) is UNCHANGED and only the centre moves down "
-              "(lowering the head alone would just zoom in). Self-scaling "
-              "(fraction of the measured neck, not fixed pixels) so it holds at "
-              "any distance/pose, and universal (any head-centred face-cam). "
-              "0.30 centres a typical standing player; raise to drop further, "
-              "lower toward 0 if it overshoots. NOTE: nudges SHOULDER_CENTER, "
-              "part of the scoring reference; Just Dance tolerates it, but set "
-              "0 if it disturbs scoring. 0 = off (raw joints).",
+              "head, so the face lands low with empty headroom above. This is "
+              "off by default because moving HEAD/SHOULDER_CENTER in real "
+              "tracked skeletons can perturb dance scoring; nonzero values are "
+              "only applied to synthesized position-only facecam continuity "
+              "bodies. 0 = off (raw scoring joints).",
               "Kernel");
 DEFINE_int32(xam_nui_color_view_y_offset, 0,
              "Vertical pixel bias for the Kinect colour face-follow crop. The "
@@ -147,6 +145,15 @@ DEFINE_bool(
     "low-pass smoothed and the last valid normal is held across frames where "
     "the SDK drops the floor plane. Disable to fall back to a flat (0,1,0) up "
     "vector.",
+    "Kernel");
+DEFINE_bool(
+    xam_nui_gravity_from_accelerometer, false,
+    "Allow the Kinect's 3-axis accelerometer to seed vNormalToGravity before a "
+    "measured floor clip plane is available. Off by default to match the known "
+    "working DC1/DC3 scoring path: once a real floor normal has been seen, "
+    "scoring holds that floor-derived up vector across floor-plane dropouts "
+    "instead of drifting toward accelerometer bias. Enable only for diagnostics "
+    "or setups where the SDK never reports a usable floor plane.",
     "Kernel");
 DEFINE_bool(xam_nui_drive_tracked_skeletons, false,
             "Drive the Windows Kinect v1 SDK body segmentation the same way "
