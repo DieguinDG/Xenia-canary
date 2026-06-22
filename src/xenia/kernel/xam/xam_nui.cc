@@ -1211,29 +1211,9 @@ class KinectV1SkeletonRuntime {
     const DWORD sdk_tracking_flags =
         tracking_flags & kNuiSkeletonTrackingValidFlags;
     if (sdk_tracking_flags != tracking_flags) {
-      static std::atomic<uint32_t> sanitized_log_count{0};
-      const uint32_t n =
-          sanitized_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 8 || (n & (n - 1)) == 0) {
-        XELOGW(
-            "Kinect v1 skeleton tracking sanitized title flags {:08X} -> "
-            "{:08X}",
-            tracking_flags, sdk_tracking_flags);
-      }
       tracking_flags = sdk_tracking_flags;
     }
     if (skeleton_tracking_enabled_) {
-      if (skeleton_tracking_flags_ != tracking_flags) {
-        static std::atomic<uint32_t> reconfigure_log_count{0};
-        const uint32_t n =
-            reconfigure_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 8 || (n & (n - 1)) == 0) {
-          XELOGI(
-              "Kinect v1 skeleton tracking update {:08X} ignored; keeping "
-              "active flags {:08X}",
-              tracking_flags, skeleton_tracking_flags_);
-        }
-      }
       return S_OK;
     }
     if (!skeleton_event_) {
@@ -1246,16 +1226,6 @@ class KinectV1SkeletonRuntime {
                                                 tracking_flags);
     if (FAILED(hr)) {
       if (skeleton_tracking_enabled_) {
-        static std::atomic<uint32_t> rejected_log_count{0};
-        const uint32_t n =
-            rejected_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 8 || (n & (n - 1)) == 0) {
-          XELOGW(
-              "Kinect v1 skeleton tracking flags {:08X} rejected ({:08X}); "
-              "keeping active flags {:08X}",
-              tracking_flags, static_cast<uint32_t>(hr),
-              skeleton_tracking_flags_);
-        }
         return S_OK;
       }
       XELOGW("Kinect v1 skeleton tracking enable failed: {:08X}",
@@ -1724,8 +1694,6 @@ class KinectV1SkeletonRuntime {
                      packed_depth, &mapped_x, &mapped_y)
                : E_NOTIMPL;
       if (SUCCEEDED(hr)) {
-        LogColorMapDiag(depth_x, depth_y, packed_depth, mapped_x, mapped_y,
-                        true);
         *color_x = mapped_x;
         *color_y = mapped_y;
         return true;
@@ -1735,22 +1703,7 @@ class KinectV1SkeletonRuntime {
     // 640x480 colour image is the 320x240 depth image scaled 2x.
     *color_x = depth_x * 2;
     *color_y = depth_y * 2;
-    LogColorMapDiag(depth_x, depth_y, packed_depth, *color_x, *color_y, false);
     return true;
-  }
-
-  static void LogColorMapDiag(int32_t depth_x, int32_t depth_y,
-                              uint16_t packed_depth, int32_t color_x,
-                              int32_t color_y, bool sdk) {
-    static std::atomic<uint32_t> n{0};
-    const uint32_t i = n.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (i <= 8 || i % 120 == 0) {
-      XELOGI(
-          "Kinect v1 head->colour map #{}: src=sdk?{} depth=({}, {}) mm={} -> "
-          "colour=({}, {})",
-          i, sdk ? 1 : 0, depth_x, depth_y, packed_depth >> 3, color_x,
-          color_y);
-    }
   }
 
   bool BuildColorViewAreaFromSkeleton(uint32_t* digital_zoom,
@@ -1905,13 +1858,6 @@ class KinectV1SkeletonRuntime {
       return false;
     }
     if (FAILED(hr)) {
-      static std::atomic<uint32_t> failure_count{0};
-      const uint32_t n =
-          failure_count.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 8 || (n & (n - 1)) == 0) {
-        XELOGW("Kinect v1 depth NuiImageStreamGetNextFrame failed #{}: {:08X}",
-               n, static_cast<uint32_t>(hr));
-      }
       return false;
     }
     if (!frame || !frame->frame_texture) {
@@ -2050,30 +1996,7 @@ class KinectV1SkeletonRuntime {
       depth_pixel_texture->Release();
     }
     ReleaseImageFrame(depth_stream_, frame);
-    const uint32_t n =
-        depth_frame_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGI(
-          "Kinect v1 depth read #{}: frame={} pitch={} size={} "
-          "depth_pixels={} player_pixels={} remapped={} color_space={} "
-          "color_player={} raw_mask={:02X} guest_mask={:02X} center_mm={} "
-          "pixel_frame={} near={}",
-          n, frame_number, rect.pitch, rect.size, depth_pixels, player_pixels,
-          remapped_player_pixels, color_space_mapped_pixels,
-          color_space_player_pixels, raw_player_mask, guest_player_mask,
-          center_depth_mm, depth_pixel_frame ? 1 : 0, near_mode ? 1 : 0);
-    } else if (remapped_player_pixels || color_space_player_pixels) {
-      static std::atomic<uint32_t> player_update_log_count{0};
-      const uint32_t update_log =
-          player_update_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (update_log <= 16 || (update_log & (update_log - 1)) == 0) {
-        XELOGI(
-            "Kinect v1 depth player update #{}: player_pixels={} remapped={} "
-            "color_space={} color_player={} raw_mask={:02X} guest_mask={:02X}",
-            n, player_pixels, remapped_player_pixels, color_space_mapped_pixels,
-            color_space_player_pixels, raw_player_mask, guest_player_mask);
-      }
-    }
+    depth_frame_count_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
 
@@ -2209,15 +2132,6 @@ class KinectV1SkeletonRuntime {
     if (ev58 && xe::load_and_swap<uint32_t>(ev58)) {
       xboxkrnl::xeKeSetEvent(reinterpret_cast<X_KEVENT*>(ev58), 1, 0);
     }
-
-    static std::atomic<uint32_t> sig_log{0};
-    const uint32_t sn = sig_log.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (sn <= 12 || (sn & (sn - 1)) == 0) {
-      XELOGI(
-          "JD2019 depth inject #{} desc={:08X} prev[+0xA0]={:08X} "
-          "depth640={:08X} consumed_last={}",
-          sn, desc, prev_a0, depth640, (prev_a0 != desc) ? 1 : 0);
-    }
   }
 
   // Emulate the NUI camera "driver" DELIVERING a depth frame to DC3. PROVEN from
@@ -2305,97 +2219,6 @@ class KinectV1SkeletonRuntime {
               uint64_t cargs[] = {static_cast<uint64_t>(cr3), 0ull, 0x96000ull};
               kernel_state()->processor()->Execute(thread->thread_state(),
                                                    0x829CE568u, cargs, 3);
-            }
-            static std::atomic<uint32_t> n{0};
-            const uint32_t c = n.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 4 || c % 300 == 0) {
-              // Dump what the callback produced so we can see what the downstream
-              // consumer would read (descriptor fields + the linked ctx+0xA0).
-              auto* mem = kernel_state()->memory();
-              const uint32_t descp =
-                  dc3_callback_desc_.load(std::memory_order_relaxed);
-              auto rd = [&](uint32_t a) -> uint32_t {
-                auto* p = mem->TranslateVirtual<uint8_t*>(a);
-                return p ? xe::load_and_swap<uint32_t>(p) : 0xFFFFFFFFu;
-              };
-              XELOGI(
-                  "DC3 callback #{}: desc[+00]={:08X} [+04]={:08X} [+58]={:08X} "
-                  "[+5C]={:08X} [+60]={:08X} [+64]={:08X} ctx[+A0]={:08X} "
-                  "ctx[+38evt]={:08X}",
-                  c, rd(descp + 0x00), rd(descp + 0x04), rd(descp + 0x58),
-                  rd(descp + 0x5C), rd(descp + 0x60), rd(descp + 0x64),
-                  rd(0x8311C8A0u + 0xA0u), rd(0x8311C8A0u + 0x38u));
-              // The consumer (thread 0x12) drains a lockfree queue at ctx+0x2FE8
-              // and the producer (0x829CF0D8) pulls frame SLOTS from the array at
-              // ctx+0x2FF0 indexed by ctx+0x3008. Dump that state to learn the
-              // slot/frame-node structure (and whether DC3 bound a slot to our
-              // buffer 0xBDF00000), so we can enqueue a real frame node.
-              constexpr uint32_t kCtx = 0x8311C8A0u;
-              XELOGI(
-                  "DC3 queue/slots #{}: q[2FE8]={:08X} idx[3008]={:08X} "
-                  "flag[2FFC]={:08X} slots[2FF0..]={:08X} {:08X} {:08X} {:08X}",
-                  c, rd(kCtx + 0x2FE8), rd(kCtx + 0x3008), rd(kCtx + 0x2FFC),
-                  rd(kCtx + 0x2FF0), rd(kCtx + 0x2FF4), rd(kCtx + 0x2FF8),
-                  rd(kCtx + 0x2FFC));
-              const uint32_t idx = rd(kCtx + 0x3008);
-              const uint32_t slot =
-                  (idx < 8u) ? rd(kCtx + 0x2FF0 + idx * 4u) : 0u;
-              if (slot && slot != 0xFFFFFFFFu) {
-                XELOGI(
-                    "DC3 slot[idx={}]={:08X}: +0x1C={:08X} +0x34={:08X} "
-                    "+0x3D10={:08X} +0x3D14={:08X} +0x3D18={:08X}",
-                    idx, slot, rd(slot + 0x1C), rd(slot + 0x34),
-                    rd(slot + 0x3D10), rd(slot + 0x3D14), rd(slot + 0x3D18));
-              }
-              // DECISIVE one-shot scan: does DC3 ever reference our depth buffer
-              // (0xBDF00000) in its slot objects / NUI context? If found, DC3
-              // reads our buffer (issue is downstream); if NEVER, the slot->buffer
-              // link is missing (the precise fix).
-              static std::atomic<uint32_t> scanned{0};
-              uint32_t expz = 0;
-              const uint32_t target =
-                  jd4_depth_buffers_[0].load(std::memory_order_relaxed);
-              if (target &&
-                  scanned.compare_exchange_strong(expz, 1,
-                                                  std::memory_order_relaxed)) {
-                uint32_t hits = 0;
-                for (uint32_t scan = slot ? slot : kCtx;
-                     scan < (slot ? slot : kCtx) + 0x4000u && hits < 8;
-                     scan += 4) {
-                  if (rd(scan) == target) {
-                    XELOGI("DC3 buffer {:08X} referenced @ {:08X} (slot+0x{:X})",
-                           target, scan, scan - (slot ? slot : kCtx));
-                    ++hits;
-                  }
-                }
-                // also scan the context block 0x8311C8A0..+0x8000
-                for (uint32_t scan = kCtx; scan < kCtx + 0x8000u && hits < 16;
-                     scan += 4) {
-                  if (rd(scan) == target) {
-                    XELOGI("DC3 buffer {:08X} referenced @ {:08X} (ctx+0x{:X})",
-                           target, scan, scan - kCtx);
-                    ++hits;
-                  }
-                }
-                XELOGI("DC3 buffer-ref scan done: target={:08X} hits={}", target,
-                       hits);
-                // Dump the 3 stream descriptors (ctx+0x80, +0xC0, +0x100; the
-                // buffer sits at +0xC of each). Reveals type/dims/stride/format =
-                // how DC3 interprets the buffer (and which is the silhouette).
-                for (uint32_t d = 0; d < 3; ++d) {
-                  const uint32_t base = kCtx + 0x80u + d * 0x40u;
-                  XELOGI(
-                      "DC3 streamdesc[{}] @ctx+0x{:X}: {:08X} {:08X} {:08X} "
-                      "{:08X} | buf={:08X} {:08X} {:08X} {:08X} | {:08X} "
-                      "{:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
-                      d, 0x80u + d * 0x40u, rd(base + 0x00), rd(base + 0x04),
-                      rd(base + 0x08), rd(base + 0x0C), rd(base + 0x10),
-                      rd(base + 0x14), rd(base + 0x18), rd(base + 0x1C),
-                      rd(base + 0x20), rd(base + 0x24), rd(base + 0x28),
-                      rd(base + 0x2C), rd(base + 0x30), rd(base + 0x34),
-                      rd(base + 0x38), rd(base + 0x3C));
-                }
-              }
             }
           }
           return 0;
@@ -2757,24 +2580,6 @@ class KinectV1SkeletonRuntime {
     if (latest_depth_.size() != kNuiDepthWidth * kNuiDepthHeight) {
       return;
     }
-    // DECISIVE PROBE (xam_nui_depth_test_pattern): overwrite the SOURCE depth so
-    // a bright full-frame gradient propagates into EVERY downstream buffer at
-    // once -- the CPU/LockRect buffers (flat/stride/depth_color384, which the
-    // title's AtgNuiVisualization::SetDepthTexture LockRect-reads) AND the GPU
-    // title surface. Every pixel carries depth + player-index bit 1, so it
-    // survives segmentation. If the title then shows a gradient where the
-    // silhouette belongs, it IS consuming our depth and only data/format
-    // remains; if it stays black, the title reads a surface we are not feeding.
-    if (cvars::xam_nui_depth_test_pattern) {
-      for (uint32_t i = 0; i < latest_depth_.size(); ++i) {
-        const uint32_t x = i % kNuiDepthWidth;
-        const uint32_t y = i / kNuiDepthWidth;
-        const uint16_t depth_mm = static_cast<uint16_t>(800 + ((x + y) & 0x3FF));
-        latest_depth_[i] = static_cast<uint16_t>((depth_mm << 3) | 0x1);
-      }
-      latest_depth_color_space_ = latest_depth_;
-      latest_depth_color_space_valid_.store(true, std::memory_order_relaxed);
-    }
     for (uint32_t y = 0; y < kNuiDepthHeight; ++y) {
       uint8_t* flat_row = flat + y * kNuiDepthWidth * sizeof(uint16_t);
       uint8_t* stride_row = stride + y * stride_width * sizeof(uint16_t);
@@ -2864,26 +2669,6 @@ class KinectV1SkeletonRuntime {
       // prior fix did, mis-translated to the wrong physical page and never
       // touched this surface -> the texture stayed at its first empty upload.)
       NotifyGpuMemoryWritten(title_depth_addr, stride_size);
-      // Diagnostic: prove the surface is filled + invalidated, and how many
-      // player pixels reached it, so the live log shows the GPU silhouette
-      // texture refreshing instead of freezing on upload #1.
-      static std::atomic<uint32_t> title_fill_log{0};
-      const uint32_t tfn =
-          title_fill_log.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (tfn <= 4 || tfn % 300 == 0) {
-        uint32_t player_px = 0;
-        if (latest_depth_color_space_valid_.load(std::memory_order_relaxed) &&
-            latest_depth_color_space_.size() ==
-                kNuiDepthWidth * kNuiDepthHeight) {
-          for (uint16_t v : latest_depth_color_space_) {
-            if (v & kNuiImagePlayerIndexMask) ++player_px;
-          }
-        }
-        XELOGI(
-            "NUI title depth surface fill #{}: phys={:08X} size={:X} "
-            "color_space_player_px={}",
-            tfn, title_depth_addr, stride_size, player_px);
-      }
     }
     // Dense 640x480 / 1280-pitch depth+player buffer for the Just Dance 2019
     // silhouette converter (0x82B94210), which walks 0x96000 bytes (1280 * 480).
@@ -2966,7 +2751,6 @@ class KinectV1SkeletonRuntime {
           }
           push_src = dc3_cs640_.data();
         }
-        uint32_t filled = 0;
         for (uint32_t i = 0; i < jd4_count; ++i) {
           const uint32_t phys =
               jd4_depth_buffers_[i].load(std::memory_order_relaxed);
@@ -2979,25 +2763,6 @@ class KinectV1SkeletonRuntime {
           }
           if (auto* jd4_dst = memory->TranslateVirtual<uint8_t*>(phys)) {
             std::memcpy(jd4_dst, push_src, kBigBytes);
-            ++filled;
-          }
-        }
-        // PROBE: confirm the DC3 push buffers (0xBDF00000...) actually get the
-        // segmented depth each frame (non-zero player pixels in the source d640).
-        if (jd4_count) {
-          static std::atomic<uint32_t> filln{0};
-          const uint32_t fc = filln.fetch_add(1, std::memory_order_relaxed) + 1;
-          if (fc <= 4 || fc % 300 == 0) {
-            uint32_t nz = 0;
-            for (uint32_t p = 0; p < kBigBytes; p += 2) {
-              if (d640[p] || d640[p + 1]) ++nz;
-            }
-            XELOGI(
-                "DC3 push-buffer fill #{}: count={} filled={} buf0={:08X} "
-                "nonzero_px={}/{}",
-                fc, jd4_count, filled,
-                jd4_depth_buffers_[0].load(std::memory_order_relaxed), nz,
-                kBigBytes / 2);
           }
         }
       }
@@ -3178,12 +2943,7 @@ class KinectV1SkeletonRuntime {
     pending_color_frame_number_.store(frame_number, std::memory_order_relaxed);
     frame->frame_texture->UnlockRect(0);
     ReleaseImageFrame(color_stream_, frame);
-    const uint32_t n =
-        color_frame_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGI("Kinect v1 color read #{}: frame={} pitch={} size={}", n,
-             frame_number, rect.pitch, rect.size);
-    }
+    color_frame_count_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
 
@@ -3229,20 +2989,6 @@ class KinectV1SkeletonRuntime {
       int32_t view_center_y = 0;
       const bool view_area_valid =
           CopyColorViewArea(&digital_zoom, &view_center_x, &view_center_y);
-      // Diagnostic: prove whether the head-following crop centre actually moves
-      // (face-follow) or is stuck. Logged once per second-ish.
-      {
-        static std::atomic<uint32_t> view_log{0};
-        const uint32_t vn =
-            view_log.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (vn <= 8 || vn % 60 == 0) {
-          XELOGI(
-              "Kinect v1 colour view-area #{}: valid={} zoom={} center=({}, "
-              "{}) crop={}",
-              vn, view_area_valid ? 1 : 0, digital_zoom, view_center_x,
-              view_center_y, cvars::xam_nui_color_crop_to_view ? 1 : 0);
-        }
-      }
       std::vector<uint8_t> viewed_color;
       const uint8_t* color_source = latest_color_.data();
       // Crop the colour to the head-following digital-zoom view area (the SDK
@@ -3308,13 +3054,6 @@ class KinectV1SkeletonRuntime {
         std::memcpy(title_color, yuv_dst, yuv_bytes);
       }
       NotifyGpuMemoryWritten(title_color_addr, yuv_bytes);
-      static std::atomic<uint32_t> title_color_log{0};
-      const uint32_t tcn =
-          title_color_log.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (tcn <= 4 || tcn % 300 == 0) {
-        XELOGI("NUI title color surface fill #{}: phys={:08X} size={:X}", tcn,
-               title_color_addr, yuv_bytes);
-      }
     }
     // Fill DC3's registered type-2 (NUI_IMAGE_TYPE_COLOR_YUV) push buffers with
     // the live YUV camera. PROVEN: DC3's silhouette descriptor (ctx+0x80)
@@ -3325,7 +3064,6 @@ class KinectV1SkeletonRuntime {
     if (yuv_dst) {
       const uint32_t color_count =
           jd4_color_buffer_count_.load(std::memory_order_acquire);
-      uint32_t cfilled = 0;
       for (uint32_t i = 0; i < color_count; ++i) {
         const uint32_t phys =
             jd4_color_buffers_[i].load(std::memory_order_relaxed);
@@ -3338,17 +3076,6 @@ class KinectV1SkeletonRuntime {
         }
         if (auto* dst = memory->TranslateVirtual<uint8_t*>(phys)) {
           std::memcpy(dst, yuv_dst, yuv_bytes);
-          ++cfilled;
-        }
-      }
-      if (color_count) {
-        static std::atomic<uint32_t> ccn{0};
-        const uint32_t c = ccn.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (c <= 4 || c % 300 == 0) {
-          XELOGI(
-              "DC3 color push-buffer fill #{}: count={} filled={} buf0={:08X}",
-              c, color_count, cfilled,
-              jd4_color_buffers_[0].load(std::memory_order_relaxed));
         }
       }
     }
@@ -3372,12 +3099,6 @@ class KinectV1SkeletonRuntime {
     NuiSkeletonFrame frame = {};
     const HRESULT hr = ReadSkeletonFrame(wait_ms, &frame);
     if (hr == S_FALSE || hr == kNuiFrameNoData) {
-      const uint32_t no_data =
-          skeleton_no_data_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (no_data == 1 || no_data % 1000 == 0) {
-        XELOGI("Kinect v1 skeleton polling: no frame yet ({}) hr={:08X}",
-               no_data, static_cast<uint32_t>(hr));
-      }
       return false;
     }
     if (FAILED(hr)) {
@@ -3454,179 +3175,8 @@ class KinectV1SkeletonRuntime {
       XELOGI("Kinect v1 skeleton guest frame published: published={} sdk={}",
              published, frame.frame_number);
     }
-    AccumulateHeadJitter(frame, best_skeleton_index);
-    DumpSkeletonValues(frame, best_skeleton_index, published);
     SignalSkeletonFrameEvent();
     return true;
-  }
-
-  // Track the HEAD joint's frame-to-frame displacement for the tracked body,
-  // every frame, so the NUI-VALUES dump can report the true raw jitter (the
-  // per-dump head_dpos samples 30 frames apart and so mixes in real movement).
-  void AccumulateHeadJitter(const NuiSkeletonFrame& frame,
-                            uint32_t best_skeleton_index) {
-    if (cvars::xam_nui_log_skeleton_values <= 0) {
-      return;
-    }
-    if (best_skeleton_index >= kNuiSkeletonCount) {
-      last_frame_head_valid_ = false;
-      return;
-    }
-    const auto& head = frame.skeleton_data[best_skeleton_index].skeleton_positions[3];
-    if (last_frame_head_valid_) {
-      const float dx = head.x - last_frame_head_[0];
-      const float dy = head.y - last_frame_head_[1];
-      const float dz = head.z - last_frame_head_[2];
-      const double d = std::sqrt(double(dx * dx + dy * dy + dz * dz));
-      if (jitter_count_ == 0) {
-        jitter_min_ = jitter_max_ = d;
-      } else {
-        jitter_min_ = std::min(jitter_min_, d);
-        jitter_max_ = std::max(jitter_max_, d);
-      }
-      jitter_sum_ += d;
-      ++jitter_count_;
-    }
-    last_frame_head_[0] = head.x;
-    last_frame_head_[1] = head.y;
-    last_frame_head_[2] = head.z;
-    last_frame_head_valid_ = true;
-  }
-
-  // Diagnostic: dump the exact skeleton the host hands the title, so the values
-  // feeding dance scoring (joints / vNormalToGravity / vFloorClipPlane) can be
-  // verified instead of guessed at. Gated behind xam_nui_log_skeleton_values
-  // (N = every N published frames; 0 = off). Logs the raw host floats, which
-  // ConvertSkeletonFrameToGuest copies verbatim into the guest frame.
-  void DumpSkeletonValues(const NuiSkeletonFrame& frame,
-                          uint32_t best_skeleton_index, uint32_t published) {
-    const int32_t interval = cvars::xam_nui_log_skeleton_values;
-    if (interval <= 0 || (published % static_cast<uint32_t>(interval)) != 0) {
-      return;
-    }
-    const auto& g = frame.normal_to_gravity;
-    const auto& f = frame.floor_clip_plane;
-    if (best_skeleton_index >= kNuiSkeletonCount) {
-      XELOGI(
-          "NUI-VALUES f#{}: NO TRACKED BODY | gravity=({:.3f},{:.3f},{:.3f},"
-          "{:.3f}) floor=({:.3f},{:.3f},{:.3f},{:.3f})",
-          published, g.x, g.y, g.z, g.w, f.x, f.y, f.z, f.w);
-      return;
-    }
-    const auto& s = frame.skeleton_data[best_skeleton_index];
-    const auto& head = s.skeleton_positions[3];  // HEAD
-    // Per-frame head jitter: distance the HEAD joint moved since the last dump
-    // interval. A still player should show only millimetre-scale raw SDK noise.
-    const float dx = head.x - last_dump_head_[0];
-    const float dy = head.y - last_dump_head_[1];
-    const float dz = head.z - last_dump_head_[2];
-    const float head_jitter = std::sqrt(dx * dx + dy * dy + dz * dz);
-    last_dump_head_[0] = head.x;
-    last_dump_head_[1] = head.y;
-    last_dump_head_[2] = head.z;
-
-    const double jit_avg = jitter_count_ ? jitter_sum_ / jitter_count_ : 0.0;
-    // grav_out = the up vector we actually hand the title (derived from the
-    // floor plane when the SDK leaves vNormalToGravity zero). tilt = angle of
-    // grav_out off straight up, i.e. the camera tilt the title now levels out.
-    float gl = std::sqrt(gravity_up_[0] * gravity_up_[0] +
-                         gravity_up_[1] * gravity_up_[1] +
-                         gravity_up_[2] * gravity_up_[2]);
-    const float ginv = gl > 1e-6f ? 1.0f / gl : 0.0f;
-    const float gox = gravity_up_[0] * ginv, goy = gravity_up_[1] * ginv,
-                goz = gravity_up_[2] * ginv;
-    const float tilt_deg =
-        gravity_up_valid_
-            ? std::acos(std::clamp(goy, -1.0f, 1.0f)) * 57.29578f
-            : 0.0f;
-    // grav_src tells which source actually drove grav_out this frame: floor =
-    // the measured floor-plane normal, held = the previous floor-derived normal
-    // held across a dropout, ACCEL/extrap = startup fallback, sdk = SDK gravity.
-    const bool accel_v = accel_up_valid_.load(std::memory_order_relaxed);
-    const bool floor_present =
-        std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z) >= 1e-3f;
-    const bool sdk_gravity = std::fabs(g.x) > 1e-6f ||
-                             std::fabs(g.y) > 1e-6f ||
-                             std::fabs(g.z) > 1e-6f;
-    const char* grav_src =
-        sdk_gravity
-            ? "sdk"
-            : (floor_present && cvars::xam_nui_gravity_from_floor)
-                  ? "floor"
-                  : gravity_up_valid_
-                        ? "held"
-                        : (cvars::xam_nui_gravity_from_accelerometer && accel_v)
-                              ? "ACCEL"
-                              : "extrap";
-    XELOGI(
-        "NUI-VALUES f#{}: id={} state={} center=({:.3f},{:.3f},{:.3f}) "
-        "sdk_grav=({:.3f},{:.3f},{:.3f},{:.3f}) grav_out=({:.3f},{:.3f},{:.3f}) "
-        "grav_src={} accel_up=({:.3f},{:.3f},{:.3f}) "
-        "tilt={:.1f}deg floor=({:.3f},{:.3f},{:.3f},{:.3f}) head_dpos={:.4f}m "
-        "perframe_jitter[min={:.4f} avg={:.4f} max={:.4f}]m n={} quality={:08X}",
-        published, s.tracking_id, s.tracking_state, s.position.x, s.position.y,
-        s.position.z, g.x, g.y, g.z, g.w, gox, goy, goz, grav_src,
-        accel_up_x_.load(std::memory_order_relaxed),
-        accel_up_y_.load(std::memory_order_relaxed),
-        accel_up_z_.load(std::memory_order_relaxed), tilt_deg, f.x, f.y, f.z,
-        f.w, head_jitter, jitter_min_, jit_avg, jitter_max_, jitter_count_,
-        s.quality_flags);
-    jitter_sum_ = 0.0;
-    jitter_min_ = 0.0;
-    jitter_max_ = 0.0;
-    jitter_count_ = 0;
-    for (uint32_t j = 0; j < kNuiSkeletonPositionCount; ++j) {
-      const auto& p = s.skeleton_positions[j];
-      const int32_t st = s.skeleton_position_tracking_state[j];
-      XELOGI("NUI-VALUES   [{:>2}] {:<15} {} ({:+.3f},{:+.3f},{:+.3f})", j,
-             kNuiJointNames[j],
-             (st >= 0 && st < 3) ? kNuiJointStateNames[st] : "???", p.x, p.y,
-             p.z);
-    }
-    // Face-cam framing diagnostic: replicate the title's PlayerHeadImage crop
-    // (centre = HEAD in colour, half-size from |HEAD-SHOULDER_CENTER| at 4:3 x
-    // 0.65, with the title's top/bottom clamp) from the SAME head/shoulder this
-    // dump shows, so the actual thumbnail framing is visible in the log without
-    // changing what the title renders. Reads the (already head-drop-adjusted)
-    // joints, so it reflects exactly what the title crops.
-    {
-      const auto& hp = s.skeleton_positions[3];
-      const auto& sp = s.skeleton_positions[2];
-      // Apply the same head-drop the guest conversion applies, so the logged
-      // crop matches what the title actually renders.
-      const float f_drop =
-          static_cast<float>(cvars::xam_nui_facecam_head_drop);
-      const float vx = f_drop * (hp.x - sp.x);
-      const float vy = f_drop * (hp.y - sp.y);
-      const float vz = f_drop * (hp.z - sp.z);
-      X_NUI_VECTOR4 head_pt{}, sh_pt{};
-      head_pt.x = hp.x - vx; head_pt.y = hp.y - vy; head_pt.z = hp.z - vz;
-      head_pt.w = 1.0f;
-      sh_pt.x = sp.x - vx; sh_pt.y = sp.y - vy; sh_pt.z = sp.z - vz;
-      sh_pt.w = 1.0f;
-      int32_t hcx = 0, hcy = 0, scx = 0, scy = 0;
-      if (GetColorCoordinatesForSkeletonPoint(head_pt, &hcx, &hcy) &&
-          GetColorCoordinatesForSkeletonPoint(sh_pt, &scx, &scy)) {
-        const float kW = static_cast<float>(kNuiColorWidth);
-        const float kH = static_cast<float>(kNuiColorHeight);
-        float cu = hcx / kW, cv = hcy / kH;
-        const float du = (hcx - scx) / kW, dv = (hcy - scy) / kH;
-        float hw = std::sqrt(du * du + dv * dv);
-        float hh = hw * (4.0f / 3.0f);
-        hw *= 0.65f;
-        hh *= 0.65f;
-        bool clamped = false;
-        if (cv - hh < 0.0f) { cv = hh; clamped = true; }
-        else if (cv + hh > 1.0f) { cv = 1.0f - hh; clamped = true; }
-        XELOGI(
-            "NUI-FACECAM head_col=({},{}) shoulder_col=({},{}) of {}x{} -> "
-            "cropV=[{:.0f}..{:.0f}] centreV={:.0f} halfH={:.0f}px clamped={} "
-            "(face sits at the title's HEAD row {})",
-            hcx, hcy, scx, scy, static_cast<int>(kW), static_cast<int>(kH),
-            (cv - hh) * kH, (cv + hh) * kH, cv * kH, hh * kH, clamped ? 1 : 0,
-            hcy);
-      }
-    }
   }
 
   static void WriteGuestVector(X_NUI_VECTOR4& guest_vector,
@@ -3976,24 +3526,8 @@ class KinectV1SkeletonRuntime {
         }
       }
       uint32_t elevation_refresh = 0;
-      // Per-second delivery-health summary, gated behind the same diagnostic
-      // cvar as the skeleton-value dump. Answers "is Xenia keeping up with the
-      // Kinect constantly?": frames/s should hold ~30 and the per-frame delivery
-      // period should stay near 33 ms. A high depth cost or a large period max
-      // means depth work on this thread is stalling skeleton delivery (the
-      // title then scores against a stale/bursty pose).
-      uint32_t health_iters = 0;
-      double health_depth_ms_sum = 0.0, health_depth_ms_max = 0.0;
-      double health_skel_ms_max = 0.0;
-      double health_period_ms_max = 0.0;
-      auto health_window_start = std::chrono::steady_clock::now();
-      auto prev_poll_start = health_window_start;
       while (poller_running_.load(std::memory_order_relaxed)) {
         const auto poll_start = std::chrono::steady_clock::now();
-        const double period_ms = std::chrono::duration<double, std::milli>(
-                                     poll_start - prev_poll_start)
-                                     .count();
-        prev_poll_start = poll_start;
         // Track the physical motor (~1 Hz, off any held lock) so the
         // extrapolated floor plane rotates as the sensor tilts during the
         // start-up floor scan and follows any manual tilt. Cheap relative to
@@ -4019,45 +3553,12 @@ class KinectV1SkeletonRuntime {
         }
         const bool skeleton_updated =
             PollSkeletonFrameOnce(kNuiSkeletonPollWaitMs);
-        const auto after_skel = std::chrono::steady_clock::now();
         const bool depth_updated = PollDepthFrameOnce(0);
         if (depth_updated) {
           PublishDepthToGuest();
         }
-        const auto after_depth = std::chrono::steady_clock::now();
         if (skeleton_updated || depth_updated) {
           SignalFrameEndEvent();
-        }
-        if (cvars::xam_nui_log_skeleton_values > 0) {
-          const double skel_ms = std::chrono::duration<double, std::milli>(
-                                     after_skel - poll_start)
-                                     .count();
-          const double depth_ms = std::chrono::duration<double, std::milli>(
-                                      after_depth - after_skel)
-                                      .count();
-          ++health_iters;
-          health_depth_ms_sum += depth_ms;
-          health_depth_ms_max = std::max(health_depth_ms_max, depth_ms);
-          health_skel_ms_max = std::max(health_skel_ms_max, skel_ms);
-          // Ignore the very first period (prev_poll_start seeded at startup).
-          if (health_iters > 1) {
-            health_period_ms_max = std::max(health_period_ms_max, period_ms);
-          }
-          const double window_ms = std::chrono::duration<double, std::milli>(
-                                       after_depth - health_window_start)
-                                       .count();
-          if (window_ms >= 1000.0) {
-            XELOGI(
-                "NUI-HEALTH: {} frames/s | depth avg={:.1f} max={:.1f}ms | "
-                "skel max={:.1f}ms | deliver-period max={:.1f}ms (ideal ~33)",
-                health_iters, health_depth_ms_sum / health_iters,
-                health_depth_ms_max, health_skel_ms_max, health_period_ms_max);
-            health_iters = 0;
-            health_depth_ms_sum = health_depth_ms_max = 0.0;
-            health_skel_ms_max = 0.0;
-            health_period_ms_max = 0.0;
-            health_window_start = after_depth;
-          }
         }
         const auto elapsed = std::chrono::steady_clock::now() - poll_start;
         // Poll at the SDK's native skeleton rate (~30 Hz). Throttling the poller
@@ -4185,7 +3686,6 @@ class KinectV1SkeletonRuntime {
   std::atomic_bool guest_set_tracked_skeletons_ = false;
   std::atomic_bool poller_running_ = false;
   std::atomic_bool color_poller_running_ = false;
-  std::atomic<uint32_t> skeleton_no_data_count_ = 0;
   std::atomic<uint32_t> latest_skeleton_frame_number_ = 0;
   std::atomic<uint32_t> last_delivered_skeleton_frame_ = 0;
   std::atomic_bool latest_skeleton_frame_valid_ = false;
@@ -4307,19 +3807,6 @@ class KinectV1SkeletonRuntime {
   std::atomic<uint32_t> last_logged_host_player_index_ =
       std::numeric_limits<uint32_t>::max();
   X_NUI_SKELETON_FRAME latest_skeleton_frame_ = {};
-  // Last HEAD joint position seen by the skeleton-value diagnostic, for the
-  // per-frame jitter delta. Only touched on the skeleton poller thread.
-  float last_dump_head_[3] = {0.0f, 0.0f, 0.0f};
-  // Per-frame (not per-dump) HEAD-joint jitter accumulators, updated every
-  // tracked frame on the poller thread and summarised in each NUI-VALUES dump.
-  // The min over a window approximates the raw SDK noise floor (frames where
-  // the dancer is briefly still); the max is the fastest real movement.
-  float last_frame_head_[3] = {0.0f, 0.0f, 0.0f};
-  bool last_frame_head_valid_ = false;
-  double jitter_sum_ = 0.0;
-  double jitter_min_ = 0.0;
-  double jitter_max_ = 0.0;
-  uint32_t jitter_count_ = 0;
   // Smoothed gravity-up vector derived from the floor clip plane normal, held
   // across frames where the SDK drops the floor plane. Skeleton poller thread.
   float gravity_up_[3] = {0.0f, 1.0f, 0.0f};
@@ -5016,42 +4503,12 @@ bool LockNuiImageTextureToGuest(uint32_t texture, uint32_t level,
   if (!image) {
     locked->pitch = 0;
     locked->bits = 0;
-    XELOGW("Kinect v1 NUI {} texture LockRect has no frame yet",
-           is_color             ? "color"
-           : is_color_yuv       ? "color-yuv"
-           : is_mini_depth_only ? "mini-depth-only"
-           : is_mini_depth      ? "mini-depth+player"
-           : is_depth_color_space_only
-               ? "depth-only color-space"
-           : is_depth_color_space ? "depth+player color-space"
-           : is_depth_only      ? "depth-only"
-                                : "depth+player");
     return true;
   }
 
   const uint32_t bits = image + top * pitch + left * bytes_per_pixel;
   locked->pitch = static_cast<int32_t>(pitch);
   locked->bits = bits;
-
-  static std::atomic<uint32_t> nui_lock_calls{0};
-  const uint32_t n =
-      nui_lock_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 16 || (n & (n - 1)) == 0) {
-    XELOGI("Kinect v1 NUI {} texture LockRect #{}: tex={:08X} "
-           "level={} out={:08X} rect={:08X} flags={:08X} pitch={} bits={:08X}",
-           is_color             ? "color"
-           : is_color_yuv       ? "color-yuv"
-           : is_mini_depth_only ? "mini-depth-only"
-           : is_mini_depth      ? "mini-depth+player"
-           : is_depth_color_space_only
-               ? "depth-only color-space"
-           : is_depth_color_space ? "depth+player color-space"
-           : is_depth_only      ? "depth-only"
-                                : "depth+player",
-           n,
-           texture, level, locked_rect, rect,
-           flags, pitch, bits);
-  }
   return true;
 }
 
@@ -5159,16 +4616,6 @@ uint32_t GetNuiImageFrameNodeGuestAddress(uint32_t image_type,
   xe::store_and_swap<uint32_t>(p + 0x1C, digital_zoom);
   xe::store_and_swap<int32_t>(p + 0x20, view_center_x);
   xe::store_and_swap<int32_t>(p + 0x24, view_center_y);
-
-  static std::atomic<uint32_t> log_count{0};
-  const uint32_t n = log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 16 || (n & (n - 1)) == 0) {
-    XELOGI(
-        "Kinect v1 NUI image frame #{}: type={} res={} timestamp={} frame={} "
-        "texture={:08X} view_area={} zoom={} center=({}, {})",
-        n, image_type, resolution, timestamp, frame_number, texture,
-        view_area_valid ? 1 : 0, digital_zoom, view_center_x, view_center_y);
-  }
   return addr;
 }
 
@@ -5530,43 +4977,6 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
   const bool request_readable =
       ReadGuestDwords(request_address, request_words,
                       sizeof(request_words) / sizeof(request_words[0]));
-  static std::atomic<uint32_t> log_count{0};
-  const uint32_t call = log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-  const bool high_frequency_command =
-      command_value == 0x00000006 || command_value == 0x00001003 ||
-      command_value == 0x00001004 || command_value == 0x00001005 ||
-      command_value == 0x00000252 || command_value == 0x00001401 ||
-      command_value == 0x00001402;
-  const bool should_log =
-      call <= 16 || !high_frequency_command || (call & (call - 1)) == 0;
-  if (should_log) {
-    XELOGI(
-        "KINECT: XamXStudioRequest #{} command={:08X} in_out={:08X} "
-        "readable={} ready={} words=[{:08X} {:08X} {:08X} {:08X}]",
-        call, command_value, request_address, request_readable ? 1 : 0,
-        IsNuiReady() ? 1 : 0, request_words[0], request_words[1],
-        request_words[2], request_words[3]);
-  }
-
-  // PROBE: DC3 polls cmd 0x1410 ~1264x (its per-frame stream read; caller
-  // 0x829CCF94 builds a request with key 0x52B5 + stride 0x300). Dump the full
-  // request so we can map the depth-delivery protocol (and later fill the reply
-  // with our buffer). Also re-dump AFTER, to see which fields the title reads.
-  if (command_value == 0x00001410 && request_address) {
-    uint32_t r[16] = {};
-    if (ReadGuestDwords(request_address, r, 16)) {
-      static std::atomic<uint32_t> n1410{0};
-      const uint32_t c = n1410.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (c <= 6 || c % 600 == 0) {
-        XELOGI(
-            "DC3 0x1410 #{} req[0..7]={:08X} {:08X} {:08X} {:08X} {:08X} "
-            "{:08X} {:08X} {:08X}  [8..15]={:08X} {:08X} {:08X} {:08X} {:08X} "
-            "{:08X} {:08X} {:08X}",
-            c, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9],
-            r[10], r[11], r[12], r[13], r[14], r[15]);
-      }
-    }
-  }
 
   if (command_value == 0x00000006) {
     auto* out = request_address && kernel_state()
@@ -5598,17 +5008,6 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
     if (out) {
       out[2] = wrote ? static_cast<uint32_t>(sizeof(X_NUI_SKELETON_FRAME)) : 0u;
     }
-    static std::atomic<uint32_t> skeleton_log_count{0};
-    const uint32_t skeleton_call =
-        skeleton_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (skeleton_call <= 16 ||
-        (skeleton_call & (skeleton_call - 1)) == 0) {
-      XELOGI(
-          "KINECT: XamXStudioRequest(00001402) frame_ptr={:08X} size={:08X} "
-          "wrote={} state={} tracked={}",
-          out_frame_ptr, out_frame_size, wrote ? 1 : 0,
-          GetNuiInjectionState(), GetNuiTrackedSkeletonCount());
-    }
     return wrote ? X_ERROR_SUCCESS : kXamNuiFrameNoData;
   }
 
@@ -5630,43 +5029,6 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
           request_words[0]);
       if (req) {
         const uint32_t opcode = req[0];
-        static std::atomic<uint32_t> camera_request_log_count{0};
-        const uint32_t camera_log =
-            camera_request_log_count.fetch_add(1, std::memory_order_relaxed) +
-            1;
-        if (camera_log <= 32 || (camera_log & (camera_log - 1)) == 0) {
-          XELOGI(
-              "KINECT: XamXStudioRequest(00001003) camera #{} opcode={:08X} "
-              "req={:08X} args=[{:08X} {:08X} {:08X}]",
-              camera_log, opcode, request_words[0], uint32_t(req[1]),
-              uint32_t(req[2]), uint32_t(req[3]));
-        }
-        // Push/DMA camera-model diagnostic for JD4 (555308B5) AND DC3
-        // (373307D9). These titles register frame buffers via the _NUICAM
-        // opcodes (0x05/0x18/0x21) and expect the "driver" to fill them, instead
-        // of (only) the pull-fetch path (0x1004/0x1402) we emulate. The args
-        // logged above are just req[1..3]; the buffer pointer/size/type live
-        // deeper (e.g. req[6..8]). Dump req[0..19] so the exact registered
-        // depth-buffer address+size can be mapped before filling it -- without
-        // this the silhouette panel colorizes an all-zero buffer (renders empty).
-        // Log-only, so it cannot affect title state.
-        const uint32_t nuicam_tid = kernel_state()->title_id();
-        if ((nuicam_tid == 0x555308B5u || nuicam_tid == 0x373307D9u) &&
-            (camera_log <= 64 || (camera_log & (camera_log - 1)) == 0)) {
-          uint32_t r[20] = {};
-          if (ReadGuestDwords(request_words[0], r, 20)) {
-            XELOGI(
-                "_NUICAM #{} op={:08X} req={:08X} [0..9]={:08X} {:08X} "
-                "{:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
-                camera_log, opcode, request_words[0], r[0], r[1], r[2], r[3],
-                r[4], r[5], r[6], r[7], r[8], r[9]);
-            XELOGI(
-                "_NUICAM #{} op={:08X} [10..19]={:08X} {:08X} {:08X} {:08X} "
-                "{:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
-                camera_log, opcode, r[10], r[11], r[12], r[13], r[14], r[15],
-                r[16], r[17], r[18], r[19]);
-          }
-        }
         switch (opcode) {
           case 0x00000000:
             // config-count query (nuiGfxInit's first call): report config 4
@@ -5710,13 +5072,11 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
             req[2] = 1u;  // ready / streams available
             break;
           case 0x00000024:
-            // EXPERIMENTAL (JD4 555308B5 only). Frame-ready poll: JD4 registers
-            // push buffers via 0x05 then polls 0x24 for a ready frame. Report a
-            // frame ready in a rotating buffer so JD4 starts consuming the
-            // host-filled silhouette. Only touches the request buffer (no other
-            // guest memory) so it cannot corrupt JD4 state; the reply layout is
-            // a best guess - toggle xam_nui_jd4_camera_experiment off if JD4
-            // misbehaves.
+            // Frame-ready poll (JD4 555308B5 only). JD4 registers push buffers
+            // via opcode 0x05, then polls 0x24 for a ready frame. Report a frame
+            // ready in a rotating buffer so JD4 starts consuming the host-filled
+            // silhouette. Only touches the request buffer, so it cannot corrupt
+            // other guest state; gated by xam_nui_jd4_camera_experiment.
             if (kernel_state()->title_id() == 0x555308B5u &&
                 cvars::xam_nui_jd4_camera_experiment) {
               static std::atomic<uint32_t> jd4_frame_seq{0};
@@ -5741,15 +5101,6 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
     if (out) {
       const bool have_depth = GetNuiDepth384GuestAddress() != 0;
       out[1] = have_depth ? 0x00000005u : 0x00000000u;
-      static std::atomic<uint32_t> depth_fetch_log_count{0};
-      const uint32_t n =
-          depth_fetch_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (n <= 16 || (n & (n - 1)) == 0) {
-        XELOGI(
-            "KINECT: XamXStudioRequest(00001004) depth_fetch #{} "
-            "stream={:08X} have_depth={} out1={:08X}",
-            n, request_words[0], have_depth ? 1 : 0, uint32_t(out[1]));
-      }
     }
   }
 
@@ -5786,13 +5137,6 @@ static_assert(sizeof(X_NUI_DEVICE_STATUS) == 24, "Size matters");
 // Get
 dword_result_t XamNuiGetDeviceStatus_entry(
     pointer_t<X_NUI_DEVICE_STATUS> status_ptr) {
-  static std::atomic<uint32_t> call_count{0};
-  const uint32_t call =
-      call_count.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (call <= 16 || (call & (call - 1)) == 0) {
-    XELOGI("KINECT: XamNuiGetDeviceStatus #{} status_ptr={:08X}", call,
-           status_ptr.guest_address());
-  }
   /* Notes:
      - it does return a value that is not always used
      - returns values are X_ERROR_SUCCESS, 0xC0050006, and others
@@ -5812,11 +5156,6 @@ dword_result_t XamNuiGetDeviceStatus_entry(
       kinect_initialized ? kNuiHardwareStatusConnected | kNuiHardwareStatusReady
                          : 0;
   status_ptr->status = status;
-  if (call <= 16 || (call & (call - 1)) == 0) {
-    XELOGI("KINECT: XamNuiGetDeviceStatus #{} wrote status={:08X} result={:08X}",
-           call, status,
-           kinect_initialized ? X_ERROR_SUCCESS : 0xC0050006);
-  }
   return kinect_initialized ? X_ERROR_SUCCESS : 0xC0050006;
 }
 DECLARE_XAM_EXPORT1(XamNuiGetDeviceStatus, kNone, kImplemented);
@@ -5833,8 +5172,6 @@ static_assert(sizeof(X_NUI_ENROLLMENT_INFORMATION) == 16,
 dword_result_t XamNuiIdentityGetEnrollmentInfo_entry(
     dword_t enrollment_index,
     pointer_t<X_NUI_ENROLLMENT_INFORMATION> information) {
-  XELOGI("KINECT: XamNuiIdentityGetEnrollmentInfo enrollment={} out={:08X}",
-         enrollment_index.value(), information.guest_address());
   if (!information || enrollment_index >= 8) {
     return X_E_INVALIDARG;
   }
@@ -5850,8 +5187,6 @@ dword_result_t XamNuiIdentityGetEnrollmentInfo_entry(
 DECLARE_XAM_EXPORT1(XamNuiIdentityGetEnrollmentInfo, kNone, kImplemented);
 
 dword_result_t XamNuiIdentityUnenroll_entry(dword_t enrollment_index) {
-  XELOGI("KINECT: XamNuiIdentityUnenroll enrollment={}",
-         enrollment_index.value());
   if (enrollment_index >= 8) {
     return X_E_INVALIDARG;
   }
@@ -5861,8 +5196,6 @@ DECLARE_XAM_EXPORT1(XamNuiIdentityUnenroll, kNone, kImplemented);
 
 dword_result_t XamNuiIdentityGetColorTexture_entry(dword_t tracking_id,
                                                    lpdword_t texture) {
-  XELOGI("KINECT: XamNuiIdentityGetColorTexture tracking_id={:08X} out={:08X}",
-         tracking_id.value(), texture.guest_address());
   if (!texture) {
     return X_E_INVALIDARG;
   }
@@ -5877,15 +5210,12 @@ DECLARE_XAM_EXPORT1(XamNuiIdentityGetColorTexture, kNone, kImplemented);
 
 dword_result_t XamNuiEnableChatMic_entry(int_t enable) {
   g_nui_chat_mic_enabled.store(enable != 0, std::memory_order_relaxed);
-  XELOGI("KINECT: XamNuiEnableChatMic enable={}", enable.value());
   return X_E_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamNuiEnableChatMic, kNone, kImplemented);
 
 dword_result_t XamNuiStoreDepthCalibration_entry(lpvoid_t calibration,
                                                  dword_t size) {
-  XELOGI("KINECT: XamNuiStoreDepthCalibration data={:08X} size={}",
-         calibration.guest_address(), size.value());
   return calibration && size ? X_E_SUCCESS : X_E_INVALIDARG;
 }
 DECLARE_XAM_EXPORT1(XamNuiStoreDepthCalibration, kNone, kImplemented);
@@ -5901,8 +5231,6 @@ DECLARE_XAM_EXPORT1(XamUserNuiIsBiometricEnabled, kNone, kImplemented);
 
 dword_result_t XamUserNuiBind_entry(dword_t user_index,
                                     dword_t enrollment_index) {
-  XELOGI("KINECT: XamUserNuiBind user={} enrollment={}", user_index.value(),
-         enrollment_index.value());
   if (user_index >= XUserMaxUserCount || enrollment_index >= 8) {
     return X_E_INVALIDARG;
   }
@@ -5916,7 +5244,6 @@ dword_result_t XamUserNuiBind_entry(dword_t user_index,
 DECLARE_XAM_EXPORT1(XamUserNuiBind, kNone, kImplemented);
 
 dword_result_t XamUserNuiUnbind_entry(dword_t user_index) {
-  XELOGI("KINECT: XamUserNuiUnbind user={}", user_index.value());
   if (user_index >= XUserMaxUserCount) {
     return X_E_INVALIDARG;
   }
@@ -5928,8 +5255,6 @@ DECLARE_XAM_EXPORT1(XamUserNuiUnbind, kNone, kImplemented);
 
 dword_result_t XamUserNuiGetUserIndex_entry(dword_t enrollment_index,
                                             lpdword_t index) {
-  XELOGI("KINECT: XamUserNuiGetUserIndex enrollment={} index_ptr={:08X}",
-         enrollment_index.value(), index.guest_address());
   // Per nuiIdentity.h: there are NUI_IDENTITY_MAX_ENROLLMENT_COUNT (8) enrollment
   // slots, each bound to at most ONE user (NUI_ENROLLMENT_INFORMATION.dwUserIndex).
   // The title enumerates all 8 to build the enrollment->user map. The old stub
@@ -5945,8 +5270,6 @@ dword_result_t XamUserNuiGetUserIndex_entry(dword_t enrollment_index,
 DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndex, kNone, kImplemented);
 
 dword_result_t XamUserNuiGetUserIndexForSignin_entry(lpdword_t index) {
-  XELOGI("KINECT: XamUserNuiGetUserIndexForSignin index_ptr={:08X}",
-         index.guest_address());
   for (uint32_t i = 0; i < XUserMaxUserCount; i++) {
     auto profile = kernel_state()->xam_state()->GetUserProfile(i);
     if (profile) {
@@ -5960,8 +5283,6 @@ dword_result_t XamUserNuiGetUserIndexForSignin_entry(lpdword_t index) {
 DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndexForSignin, kNone, kImplemented);
 
 dword_result_t XamUserNuiGetUserIndexForBind_entry(lpdword_t index) {
-  XELOGI("KINECT: XamUserNuiGetUserIndexForBind index_ptr={:08X}",
-         index.guest_address());
   if (IsNuiReady() && index) {
     *index = 0;
     return X_E_SUCCESS;
@@ -5971,8 +5292,6 @@ dword_result_t XamUserNuiGetUserIndexForBind_entry(lpdword_t index) {
 DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndexForBind, kNone, kImplemented);
 
 dword_result_t XamNuiGetDepthCalibration_entry(lpdword_t unk1) {
-  XELOGI("KINECT: XamNuiGetDepthCalibration out_ptr={:08X}",
-         unk1.guest_address());
   /* Notes:
      - Possible returns X_STATUS_NO_SUCH_FILE, and 0x10000000
   */
@@ -5981,16 +5300,12 @@ dword_result_t XamNuiGetDepthCalibration_entry(lpdword_t unk1) {
 DECLARE_XAM_EXPORT1(XamNuiGetDepthCalibration, kNone, kImplemented);
 
 dword_result_t XamNuiGetLoadedDepthCalibration_entry(lpdword_t calibration) {
-  XELOGI("KINECT: XamNuiGetLoadedDepthCalibration out={:08X}",
-         calibration.guest_address());
   return XamNuiGetDepthCalibration_entry(calibration);
 }
 DECLARE_XAM_EXPORT1(XamNuiGetLoadedDepthCalibration, kNone, kImplemented);
 
 dword_result_t XamNuiGetCameraIntrinsics_entry(lpvoid_t intrinsics,
                                                dword_t intrinsics_size) {
-  XELOGI("KINECT: XamNuiGetCameraIntrinsics out={:08X} size={}",
-         intrinsics.guest_address(), intrinsics_size.value());
   if (!intrinsics || intrinsics.guest_address() < 0x10000 ||
       intrinsics_size < 16 || intrinsics_size > 256) {
     return X_E_INVALIDARG;
@@ -6009,8 +5324,6 @@ DECLARE_XAM_EXPORT1(XamNuiGetCameraIntrinsics, kNone, kImplemented);
 
 dword_result_t XamNuiGetDeviceSerialNumber_entry(lpvoid_t buffer,
                                                  dword_t buffer_size) {
-  XELOGI("KINECT: XamNuiGetDeviceSerialNumber buffer={:08X} size={}",
-         buffer.guest_address(), buffer_size.value());
   WriteAnsiString(buffer, buffer_size, "XENIA-KINECT-00000001");
   return X_STATUS_SUCCESS;
 }
@@ -6018,8 +5331,6 @@ DECLARE_XAM_EXPORT1(XamNuiGetDeviceSerialNumber, kNone, kImplemented);
 
 dword_result_t XamNuiGetSupportString_entry(lpvoid_t buffer,
                                             dword_t buffer_size) {
-  XELOGI("KINECT: XamNuiGetSupportString buffer={:08X} size={}",
-         buffer.guest_address(), buffer_size.value());
   if (!buffer || !buffer_size) {
     return X_E_INVALIDARG;
   }
@@ -6035,10 +5346,6 @@ DECLARE_XAM_EXPORT1(XamNuiGetFanRate, kNone, kImplemented);
 
 dword_result_t XamFitnessGetCurrentBodyProfileRecord_entry(
     unknown_t arg0, unknown_t arg1, unknown_t arg2, unknown_t arg3) {
-  XELOGI(
-      "KINECT: XamFitnessGetCurrentBodyProfileRecord args=[{:08X} {:08X} "
-      "{:08X} {:08X}]",
-      arg0.value(), arg1.value(), arg2.value(), arg3.value());
   if (!kernel_state()) {
     return X_E_INVALIDARG;
   }
@@ -6261,20 +5568,12 @@ DECLARE_XAM_EXPORT1(XamShowFitnessClearUI, kNone, kSketchy);
 
 // XamNuiGetTrueColorInfo (xam ord 0x8DF).
 // Internal XAM export (not in the public xam.h), resolved dynamically by titles
-// that use the live true-color camera path.
-//
-// Signature unknown from public headers -> we log the raw guest args so the
-// real layout can be confirmed from a trace, and report "true color available"
+// that use the live true-color camera path. Reports "true color available"
 // (640x480, the resolution Xenia already feeds for the color stream).
 dword_result_t XamNuiGetTrueColorInfo_entry(dword_t arg0, dword_t arg1,
                                             dword_t out_ptr, dword_t out_size) {
   // Observed call: arg0=1 (a type/flag), arg1=0, out_ptr=guest buffer,
   // out_size=4 (a single dword). arg0 is NOT a pointer.
-  XELOGI(
-      "KINECT: XamNuiGetTrueColorInfo arg0={:08X} arg1={:08X} out_ptr={:08X} "
-      "out_size={:08X} ready={}",
-      arg0.value(), arg1.value(), out_ptr.value(), out_size.value(),
-      IsNuiReady());
   // Write a zeroed info word into the caller's output buffer (out_size bytes,
   // observed as 4) and report success so the true-color setup path proceeds.
   // Guard the pointer so a non-pointer/garbage value can never fault the host.
@@ -6293,18 +5592,12 @@ DECLARE_XAM_EXPORT1(XamNuiGetTrueColorInfo, kNone, kImplemented);
 dword_result_t XamNatalDeviceAudioCalibrate_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamNatalDeviceAudioCalibrate {:08X} {:08X} {:08X} {:08X} "
-         "{:08X} {:08X}",
-         r3.value(), r4.value(), r5.value(), r6.value(), r7.value(),
-         r8.value());
   return X_STATUS_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamNatalDeviceAudioCalibrate, kNone, kImplemented);
 
 // Skeleton
 qword_result_t XamNuiSkeletonGetBestSkeletonIndex_entry(int_t unk) {
-  XELOGI("KINECT: XamNuiSkeletonGetBestSkeletonIndex unk={:08X}",
-         unk.value());
   const uint32_t best_index = GetNuiBestSkeletonIndex();
   return best_index != 0xFFFFFFFFu ? best_index : 0xffffffffffffffff;
 }
@@ -6315,8 +5608,6 @@ DECLARE_XAM_EXPORT1(XamNuiSkeletonGetBestSkeletonIndex, kNone, kImplemented);
 */
 
 dword_result_t XamNuiCameraTiltGetStatus_entry(lpvoid_t unk) {
-  XELOGI("KINECT: XamNuiCameraTiltGetStatus status_ptr={:08X}",
-         unk.guest_address());
   /* Notes:
      - Used by XamNuiCameraElevationGetAngle, and XamNuiCameraSetFlags
      - if it returns anything greater than -1 then both above functions continue
@@ -6331,17 +5622,12 @@ DECLARE_XAM_EXPORT1(XamNuiCameraTiltGetStatus, kNone, kImplemented);
 dword_result_t XamNuiCameraTiltReportStatus_entry(unknown_t unk1,
                                                   unknown_t unk2,
                                                   unknown_t unk3) {
-  XELOGI("KINECT: XamNuiCameraTiltReportStatus {:08X} {:08X} {:08X}",
-         unk1.value(), unk2.value(), unk3.value());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraTiltReportStatus, kNone, kImplemented);
 
 dword_result_t XamNuiCameraElevationGetAngle_entry(lpqword_t unk1,
                                                    lpdword_t unk2) {
-  XELOGI("KINECT: XamNuiCameraElevationGetAngle angle_ptr={:08X} "
-         "status_ptr={:08X}",
-         unk1.guest_address(), unk2.guest_address());
   if (!unk1 || !unk2) {
     return X_E_INVALIDARG;
   }
@@ -6356,19 +5642,16 @@ dword_result_t XamNuiCameraElevationGetAngle_entry(lpqword_t unk1,
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationGetAngle, kNone, kImplemented);
 
 dword_result_t XamNuiCameraElevationSetAngle_entry(int_t angle) {
-  XELOGI("KINECT: XamNuiCameraElevationSetAngle {}", angle.value());
   return SetNuiCameraElevationAngle(angle.value());
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetAngle, kNone, kImplemented);
 
 dword_result_t XamNuiCameraElevationStopMovement_entry(unknown_t unk1) {
-  XELOGI("KINECT: XamNuiCameraElevationStopMovement {:08X}", unk1.value());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationStopMovement, kNone, kImplemented);
 
 dword_result_t XamNuiCameraGetTiltControllerType_entry() {
-  XELOGI("KINECT: XamNuiCameraGetTiltControllerType");
   /* Notes:
      - undefined unk[8]
      - undefined8 local_28;
@@ -6387,8 +5670,6 @@ dword_result_t XamNuiCameraGetTiltControllerType_entry() {
 DECLARE_XAM_EXPORT1(XamNuiCameraGetTiltControllerType, kNone, kImplemented);
 
 dword_result_t XamNuiCameraSetFlags_entry(qword_t unk1, dword_t unk2) {
-  XELOGI("KINECT: XamNuiCameraSetFlags {:016X} {:08X}", unk1.value(),
-         unk2.value());
   /* Notes:
      - if XamNuiCameraGetTiltControllerType returns 1 then operation is done
      - else 0xffffffff8007048f
@@ -6410,16 +5691,12 @@ DECLARE_XAM_EXPORT1(XamNuiCameraSetFlags, kNone, kImplemented);
 
 dword_result_t XamNuiCameraRememberFloor_entry(unknown_t unk1,
                                                unknown_t unk2) {
-  XELOGI("KINECT: XamNuiCameraRememberFloor {:08X} {:08X}", unk1.value(),
-         unk2.value());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraRememberFloor, kNone, kImplemented);
 
 dword_result_t XamNuiCameraTiltSetCallback_entry(unknown_t callback,
                                                  unknown_t context) {
-  XELOGI("KINECT: XamNuiCameraTiltSetCallback callback={:08X} context={:08X}",
-         callback.value(), context.value());
 #if XE_PLATFORM_WIN32
   GetKinectV1SkeletonRuntime().SetTiltCallback(callback.value(),
                                               context.value());
@@ -6431,7 +5708,6 @@ DECLARE_XAM_EXPORT1(XamNuiCameraTiltSetCallback, kNone, kImplemented);
 dword_result_t XamNuiCameraElevationAutoTilt_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamNuiCameraElevationAutoTilt");
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationAutoTilt, kNone, kImplemented);
@@ -6439,16 +5715,12 @@ DECLARE_XAM_EXPORT1(XamNuiCameraElevationAutoTilt, kNone, kImplemented);
 dword_result_t XamNuiCameraElevationReverseAutoTilt_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamNuiCameraElevationReverseAutoTilt");
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationReverseAutoTilt, kNone, kImplemented);
 
 dword_result_t XamNuiCameraElevationSetCallback_entry(unknown_t callback,
                                                       unknown_t context) {
-  XELOGI(
-      "KINECT: XamNuiCameraElevationSetCallback callback={:08X} context={:08X}",
-      callback.value(), context.value());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetCallback, kNone, kImplemented);
@@ -6456,7 +5728,6 @@ DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetCallback, kNone, kImplemented);
 dword_result_t XamNuiCameraAdjustTilt_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamNuiCameraAdjustTilt");
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraAdjustTilt, kNone, kImplemented);
@@ -6467,7 +5738,6 @@ dword_result_t XamIsNuiUIActive_entry() {
 DECLARE_XAM_EXPORT1(XamIsNuiUIActive, kNone, kImplemented);
 
 dword_result_t XamNuiIsDeviceReady_entry() {
-  XELOGI("KINECT: XamNuiIsDeviceReady");
   /* device_state Notes:
    - used with XNotifyBroadcast(kXNotificationSystemNUIHardwareStatusChanged,
    device_state)
@@ -6485,7 +5755,6 @@ dword_result_t XamNuiSetForceDeviceOff_entry(int_t force_off) {
   if (force_off) {
     g_engaged_nui_tracking_id = 0;
   }
-  XELOGI("KINECT: XamNuiSetForceDeviceOff force_off={}", force_off.value());
   return X_STATUS_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamNuiSetForceDeviceOff, kNone, kImplemented);
@@ -6493,7 +5762,6 @@ DECLARE_XAM_EXPORT1(XamNuiSetForceDeviceOff, kNone, kImplemented);
 dword_result_t XamNuiNatalCameraUpdateStarting_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamNuiNatalCameraUpdateStarting");
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
 }
 DECLARE_XAM_EXPORT1(XamNuiNatalCameraUpdateStarting, kNone, kImplemented);
@@ -6501,7 +5769,6 @@ DECLARE_XAM_EXPORT1(XamNuiNatalCameraUpdateStarting, kNone, kImplemented);
 dword_result_t XamNuiNatalCameraUpdateComplete_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamNuiNatalCameraUpdateComplete");
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_DEVICE_NOT_CONNECTED;
 }
 DECLARE_XAM_EXPORT1(XamNuiNatalCameraUpdateComplete, kNone, kImplemented);
@@ -6509,7 +5776,6 @@ DECLARE_XAM_EXPORT1(XamNuiNatalCameraUpdateComplete, kNone, kImplemented);
 dword_result_t XamNuiGetSystemGestureControl_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamNuiGetSystemGestureControl");
   return 0;
 }
 DECLARE_XAM_EXPORT1(XamNuiGetSystemGestureControl, kNone, kImplemented);
@@ -6526,7 +5792,6 @@ dword_result_t XamNuiHudInterpretFrame_entry(
 DECLARE_XAM_EXPORT1(XamNuiHudInterpretFrame, kNone, kImplemented);
 
 dword_result_t XamNuiHudEnableInputFilter_entry(int_t enable) {
-  XELOGI("KINECT: XamNuiHudEnableInputFilter enable={}", enable.value());
   return X_STATUS_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamNuiHudEnableInputFilter, kNone, kImplemented);
@@ -6592,7 +5857,6 @@ uint32_t nui_unknown_1 = 0;
 char nui_unknown_2 = '\0';
 
 dword_result_t XamNuiHudSetEngagedTrackingID_entry(dword_t id) {
-  XELOGI("KINECT: XamNuiHudSetEngagedTrackingID id={:08X}", id.value());
   if (IsNuiReady()) {
     const uint32_t tracking_id = id;
     SetEngagedNuiTrackingId(tracking_id ? tracking_id
@@ -6615,7 +5879,6 @@ dword_result_t XamNuiHudSetEngagedTrackingID_entry(dword_t id) {
 DECLARE_XAM_EXPORT1(XamNuiHudSetEngagedTrackingID, kNone, kImplemented);
 
 qword_result_t XamNuiHudGetEngagedTrackingID_entry() {
-  XELOGI("KINECT: XamNuiHudGetEngagedTrackingID");
   if (IsNuiReady()) {
     const uint32_t tracking_id = GetEngagedNuiTrackingId();
     return tracking_id ? tracking_id : GetSyntheticTrackingId();
@@ -6632,16 +5895,11 @@ DECLARE_XAM_EXPORT1(XamNuiHudGetEngagedTrackingID, kNone, kImplemented);
 dword_result_t XamNuiHudGetEngagedEnrollmentIndex_entry() {
   const uint32_t tracking_id = GetEngagedNuiTrackingId();
   const uint32_t enrollment_index = GetNuiIdentityEnrollmentIndex(tracking_id);
-  XELOGI("KINECT: XamNuiHudGetEngagedEnrollmentIndex -> {:08X}; "
-         "tracking_id={:08X}, user={:08X}, flags={:08X}",
-         enrollment_index, tracking_id, GetNuiIdentityUserIndex(tracking_id),
-         GetNuiIdentityEnrollmentFlags(tracking_id));
   return enrollment_index;
 }
 DECLARE_XAM_EXPORT1(XamNuiHudGetEngagedEnrollmentIndex, kNone, kImplemented);
 
 dword_result_t XamNuiHudIsEnabled_entry() {
-  XELOGI("KINECT: XamNuiHudIsEnabled");
   /* Notes:
      - checks if XamNuiIsDeviceReady false, if nui_unknown_1 exists, and
      nui_unknown_2 is equal to null terminated string
@@ -6703,9 +5961,6 @@ DECLARE_XAM_EXPORT1(XamNuiHudGetVersions, kNone, kImplemented);
 dword_result_t XamShowNuiTroubleshooterUI_entry(dword_t user_index,
                                                 dword_t tracking_id,
                                                 dword_t flags) {
-  XELOGI("KINECT: XamShowNuiTroubleshooterUI user={} tracking_id={:08X} "
-         "flags={:08X}",
-         user_index.value(), tracking_id.value(), flags.value());
   /* Notes:
      - calls XamPackageManagerGetExperienceMode(&var) with var = 1
      - If returns less than zero or (var & 1) == 0 then get error message:
@@ -6758,7 +6013,6 @@ dword_result_t XamShowNuiTroubleshooterUI_entry(dword_t user_index,
 DECLARE_XAM_EXPORT1(XamShowNuiTroubleshooterUI, kNone, kImplemented);
 
 dword_result_t XamShowNuiHardwareRequiredUI_entry(unknown_t unk1) {
-  XELOGI("KINECT: XamShowNuiHardwareRequiredUI {:08X}", unk1.value());
   if (unk1 != 0) {
     return X_ERROR_INVALID_PARAMETER;
   }
@@ -6768,8 +6022,6 @@ dword_result_t XamShowNuiHardwareRequiredUI_entry(unknown_t unk1) {
 DECLARE_XAM_EXPORT1(XamShowNuiHardwareRequiredUI, kNone, kImplemented);
 
 dword_result_t XamShowNuiGuideUI_entry(unknown_t unk1, unknown_t unk2) {
-  XELOGI("KINECT: XamShowNuiGuideUI {:08X} {:08X}", unk1.value(),
-         unk2.value());
   /* Notes:
    - calls an unnamed function that checks XamNuiHudIsEnabled and
    XamNuiHudSetEngagedTrackingID
@@ -6795,16 +6047,12 @@ DECLARE_XAM_EXPORT1(XamShowNuiGuideUI, kNone, kSketchy);
 dword_result_t XamShowNuiGamerCardUIForXUID_entry(unknown_t unk1,
                                                   unknown_t unk2,
                                                   unknown_t unk3) {
-  XELOGI("KINECT: XamShowNuiGamerCardUIForXUID {:08X} {:08X} {:08X}",
-         unk1.value(), unk2.value(), unk3.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
 DECLARE_XAM_EXPORT1(XamShowNuiGamerCardUIForXUID, kNone, kSketchy);
 
 dword_result_t XamShowNuiAchievementsUI_entry(unknown_t unk1, unknown_t unk2,
                                               unknown_t unk3) {
-  XELOGI("KINECT: XamShowNuiAchievementsUI {:08X} {:08X} {:08X}",
-         unk1.value(), unk2.value(), unk3.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
 DECLARE_XAM_EXPORT1(XamShowNuiAchievementsUI, kNone, kSketchy);
@@ -6812,10 +6060,6 @@ DECLARE_XAM_EXPORT1(XamShowNuiAchievementsUI, kNone, kSketchy);
 dword_result_t XamShowNuiMarketplaceUI_entry(unknown_t unk1, unknown_t unk2,
                                              unknown_t unk3, unknown_t unk4,
                                              unknown_t unk5, unknown_t unk6) {
-  XELOGI("KINECT: XamShowNuiMarketplaceUI {:08X} {:08X} {:08X} {:08X} "
-         "{:08X} {:08X}",
-         unk1.value(), unk2.value(), unk3.value(), unk4.value(), unk5.value(),
-         unk6.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
 DECLARE_XAM_EXPORT1(XamShowNuiMarketplaceUI, kNone, kSketchy);
@@ -6824,15 +6068,11 @@ dword_result_t XamShowNuiDeviceSelectorUI_entry(unknown_t unk1,
                                                 unknown_t unk2,
                                                 unknown_t unk3,
                                                 unknown_t unk4) {
-  XELOGI("KINECT: XamShowNuiDeviceSelectorUI {:08X} {:08X} {:08X} {:08X}",
-         unk1.value(), unk2.value(), unk3.value(), unk4.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
 DECLARE_XAM_EXPORT1(XamShowNuiDeviceSelectorUI, kNone, kSketchy);
 
-void XamShowNuiDirtyDiscErrorUI_entry(unknown_t unk1) {
-  XELOGI("KINECT: XamShowNuiDirtyDiscErrorUI {:08X}", unk1.value());
-}
+void XamShowNuiDirtyDiscErrorUI_entry(unknown_t unk1) {}
 DECLARE_XAM_EXPORT1(XamShowNuiDirtyDiscErrorUI, kNone, kSketchy);
 
 dword_result_t XamShowNuiCompatibilityUI(unknown_t r3, unknown_t r4,
@@ -6935,7 +6175,6 @@ DECLARE_XAM_EXPORT1(XamTestShowNuiTroubleshooterUI, kNone, kImplemented);
 dword_result_t XamReportKinectSettingsChangedEvent_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamReportKinectSettingsChangedEvent");
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamReportKinectSettingsChangedEvent, kNone, kImplemented);
@@ -6970,7 +6209,6 @@ DECLARE_XAM_EXPORT1(ControlPackSideNavControlGetNuiHandle, kNone, kSketchy);
 uint64_t NUI_Session_Id = 0;
 
 qword_result_t XamNuiIdentityGetSessionId_entry() {
-  XELOGI("KINECT: XamNuiIdentityGetSessionId");
   if (NUI_Session_Id == 0) {
     // xboxkrnl::XeCryptRandom_entry(NUI_Session_Id, 8);
     NUI_Session_Id = 0xDEADF00DDEADF00D;
@@ -6981,9 +6219,6 @@ DECLARE_XAM_EXPORT1(XamNuiIdentityGetSessionId, kNone, kImplemented);
 
 dword_result_t XamNuiIdentityEnrollForSignIn_entry(dword_t unk1, qword_t unk2,
                                                    qword_t unk3, dword_t unk4) {
-  XELOGI("KINECT: XamNuiIdentityEnrollForSignIn {:08X} {:016X} {:016X} "
-         "{:08X}",
-         unk1.value(), unk2.value(), unk3.value(), unk4.value());
   /* Notes:
      - Decompiler issues so double check
   */
@@ -7010,10 +6245,6 @@ dword_result_t XamNuiIdentityIdentifyWithBiometric_entry(
   if (tracking_id) {
     SetEngagedNuiTrackingId(tracking_id);
   }
-  XELOGI("KINECT: XamNuiIdentityIdentifyWithBiometric {:08X} {:08X} {:08X} "
-         "{:08X} {:08X} {:08X}; tracking_id={:08X}",
-         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
-         uint32_t(r8), GetEngagedNuiTrackingId());
   return IsNuiReady() ? X_STATUS_SUCCESS : X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamNuiIdentityIdentifyWithBiometric, kNone, kImplemented);
@@ -7021,10 +6252,6 @@ DECLARE_XAM_EXPORT1(XamNuiIdentityIdentifyWithBiometric, kNone, kImplemented);
 dword_result_t XamNuiIdentityGetQualityFlags_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamNuiIdentityGetQualityFlags {:08X} {:08X} {:08X} "
-         "{:08X} {:08X} {:08X}",
-         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
-         uint32_t(r8));
   return 0;
 }
 DECLARE_XAM_EXPORT1(XamNuiIdentityGetQualityFlags, kNone, kImplemented);
@@ -7047,16 +6274,11 @@ dword_result_t XamNuiIdentityGetQualityFlagsMessage_entry(
     xe::store_and_swap<uint32_t>(p + 0x18, 1);
   }
   const uint32_t result = has_player ? X_STATUS_SUCCESS : X_E_NO_MORE_FILES;
-  XELOGI("KINECT: XamNuiIdentityGetQualityFlagsMessage msg={:08X} "
-         "{:08X} {:08X} {:08X} {:08X} {:08X} -> {:08X}; tracking_id={:08X}",
-         message.guest_address(), uint32_t(r4), uint32_t(r5), uint32_t(r6),
-         uint32_t(r7), uint32_t(r8), result, tracking_id);
   return result;
 }
 DECLARE_XAM_EXPORT1(XamNuiIdentityGetQualityFlagsMessage, kNone, kImplemented);
 
 dword_result_t XamNuiIdentityAbort_entry(dword_t unk) {
-  XELOGI("KINECT: XamNuiIdentityAbort {:08X}", unk.value());
   if (IsNuiReady()) {
     return X_STATUS_SUCCESS;
   }
@@ -7074,8 +6296,6 @@ DECLARE_XAM_EXPORT1(XamNuiIdentityAbort, kNone, kImplemented);
 // Other
 dword_result_t XamUserNuiEnableBiometric_entry(dword_t user_index,
                                                int_t enable) {
-  XELOGI("KINECT: XamUserNuiEnableBiometric user={} enable={}",
-         user_index.value(), enable.value());
   if (user_index >= XUserMaxUserCount) {
     return X_E_INVALIDARG;
   }
@@ -7090,8 +6310,6 @@ DECLARE_XAM_EXPORT1(XamUserNuiEnableBiometric, kNone, kImplemented);
 
 dword_result_t XamUserNuiGetEnrollmentIndex_entry(dword_t user_index,
                                                   lpdword_t index) {
-  XELOGI("KINECT: XamUserNuiGetEnrollmentIndex user={} index_ptr={:08X}",
-         user_index.value(), index.guest_address());
   if (IsNuiReady() && index) {
     *index = 0;
     return X_E_SUCCESS;
@@ -7103,8 +6321,6 @@ DECLARE_XAM_EXPORT1(XamUserNuiGetEnrollmentIndex, kNone, kImplemented);
 dword_result_t XamReadBiometricData_entry(unknown_t unk1, unknown_t unk2,
                                           unknown_t unk3, unknown_t unk4,
                                           unknown_t unk5) {
-  XELOGI("KINECT: XamReadBiometricData {:08X} {:08X} {:08X} {:08X} {:08X}",
-         unk1.value(), unk2.value(), unk3.value(), unk4.value(), unk5.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
 DECLARE_XAM_EXPORT1(XamReadBiometricData, kNone, kImplemented);
@@ -7112,8 +6328,6 @@ DECLARE_XAM_EXPORT1(XamReadBiometricData, kNone, kImplemented);
 dword_result_t XamWriteBiometricData_entry(unknown_t unk1, unknown_t unk2,
                                            unknown_t unk3, unknown_t unk4,
                                            unknown_t unk5) {
-  XELOGI("KINECT: XamWriteBiometricData {:08X} {:08X} {:08X} {:08X} {:08X}",
-         unk1.value(), unk2.value(), unk3.value(), unk4.value(), unk5.value());
   return IsNuiReady() ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
 }
 DECLARE_XAM_EXPORT1(XamWriteBiometricData, kNone, kImplemented);
@@ -7121,10 +6335,6 @@ DECLARE_XAM_EXPORT1(XamWriteBiometricData, kNone, kImplemented);
 dword_result_t XamNuiSkeletonScoreUpdate_entry(
     unknown_t r3, unknown_t r4, unknown_t r5, unknown_t r6, unknown_t r7,
     unknown_t r8) {
-  XELOGI("KINECT: XamNuiSkeletonScoreUpdate {:08X} {:08X} {:08X} {:08X} "
-         "{:08X} {:08X}",
-         uint32_t(r3), uint32_t(r4), uint32_t(r5), uint32_t(r6), uint32_t(r7),
-         uint32_t(r8));
   return X_STATUS_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamNuiSkeletonScoreUpdate, kNone, kImplemented);
@@ -7155,13 +6365,6 @@ dword_result_t XamNuiPlayerEngagementUpdate_entry(
       xe::store_and_swap<uint32_t>(state + 0x18, frame_number);
     }
   }
-
-  XELOGI("KINECT: XamNuiPlayerEngagementUpdate {:016X} {:08X} ptr={:08X} "
-         "{:08X} {:08X} {:08X}; tracked_count={} tracking_id={:08X} "
-         "best_index={:08X} engaged={}",
-         unk1.value(), uint32_t(unk2), engagement_state.guest_address(),
-         uint32_t(r6), uint32_t(r7), uint32_t(r8), tracked_count, tracking_id,
-         best_index, has_player ? 1 : 0);
   return X_STATUS_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamNuiPlayerEngagementUpdate, kNone, kImplemented);
@@ -7173,15 +6376,6 @@ void D3DTexture_LockRect_entry(lpvoid_t texture, dword_t level,
   if (!LockNuiImageTextureToGuest(
           texture_addr, level.value(), locked_rect.guest_address(),
           rect.guest_address(), flags.value())) {
-    static std::atomic<uint32_t> non_nui_calls{0};
-    const uint32_t n =
-        non_nui_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8 || (n & (n - 1)) == 0) {
-      XELOGW("D3DTexture_LockRect non-NUI texture #{} tex={:08X} level={} "
-             "out={:08X} rect={:08X} flags={:08X}",
-             n, texture_addr, level.value(), locked_rect.guest_address(),
-             rect.guest_address(), flags.value());
-    }
     return;
   }
 }
@@ -7191,13 +6385,6 @@ DECLARE_XAM_EXPORT2(D3DTexture_LockRect, kVideo, kImplemented,
 void D3DTexture_UnlockRect_entry(lpvoid_t texture, dword_t level) {
   if (!IsNuiImageTextureGuestAddress(texture.guest_address())) {
     return;
-  }
-  static std::atomic<uint32_t> nui_unlock_calls{0};
-  const uint32_t n =
-      nui_unlock_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 16 || (n & (n - 1)) == 0) {
-    XELOGI("Kinect v1 NUI depth texture UnlockRect #{}: tex={:08X} level={}",
-           n, texture.guest_address(), level.value());
   }
 }
 DECLARE_XAM_EXPORT2(D3DTexture_UnlockRect, kVideo, kImplemented,

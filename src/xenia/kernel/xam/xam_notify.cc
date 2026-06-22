@@ -92,10 +92,6 @@ bool TrySynthesizeNuiUiApproach(uint32_t handle, uint64_t areas,
 
   *id = kXnSysNuiUiApproach;
   *param = 0;
-  XELOGI(
-      "XNotifyGetNext: synthesized XN_SYS_NUIUIAPPROACH frame={} "
-      "tracked_count={} tracking_id={} param={:08X}",
-      frame_number, tracked_count, tracking_id, *param);
   return true;
 }
 
@@ -133,10 +129,6 @@ bool TrySynthesizeNuiBindingChanged(uint32_t handle, uint64_t areas,
 
   *id = kXnSysNuiBindingChanged;
   *param = kNuiDefaultUserIndex;
-  XELOGI(
-      "XNotifyGetNext: synthesized XN_SYS_NUIBINDINGCHANGED frame={} "
-      "tracked_count={} tracking_id={} user_index={} param={:08X}",
-      frame_number, tracked_count, tracking_id, kNuiDefaultUserIndex, *param);
   return true;
 }
 
@@ -179,10 +171,6 @@ bool TrySynthesizeNuiHardwareStatusChanged(uint32_t handle, uint64_t areas,
 
   *id = kXnSysNuiHardwareStatusChanged;
   *param = hardware_status;
-  XELOGI(
-      "XNotifyGetNext: synthesized XN_SYS_NUIHARDWARESTATUSCHANGED "
-      "status={:08X} ready={} tracked_count={} tracking_id={} frame={}",
-      hardware_status, ready ? 1 : 0, tracked_count, tracking_id, frame_number);
   return true;
 }
 

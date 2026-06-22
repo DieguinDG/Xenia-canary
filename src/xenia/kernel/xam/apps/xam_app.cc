@@ -86,14 +86,6 @@ X_HRESULT DispatchNuiCompatibilityMessage(uint32_t app_id, uint32_t message,
     }
   }
 
-  static std::atomic<uint32_t> log_count{0};
-  const uint32_t slot = log_count.fetch_add(1, std::memory_order_relaxed);
-  if (slot < 64 || (slot & (slot - 1)) == 0) {
-    XELOGI("XamApp NUI message app={:08X}, msg={:08X}, buffer={:08X}, "
-           "length={}, status={}, ready={}, tracked_count={}, tracking_id={}",
-           app_id, message, buffer_ptr, buffer_length, status, ready ? 1 : 0,
-           tracked_count, tracking_id);
-  }
   return status || ready ? X_E_SUCCESS : X_E_FAIL;
 }
 

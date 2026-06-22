@@ -1262,19 +1262,6 @@ uint32_t HandleNuiSkeletonGetNextFrame(cpu::ppc::PPCContext* context,
       valid_arguments &&
       kernel::xam::WriteNuiSkeletonFrameToGuest(frame_ptr, wait_ms);
 
-  static std::atomic<uint32_t> getter_calls{0};
-  const uint32_t n = getter_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 16 || (n & (n - 1)) == 0) {
-    XELOGW(
-        "NUI skeleton getter #{} @ {:08X}: wait={} frame={:08X} "
-        "injected={} state={} tracked={} engaged_id={} lr={:08X}",
-        n, g_nui_skeleton_get_next_frame_hook.load(std::memory_order_relaxed),
-        wait_ms, frame_ptr, injected ? 1 : 0,
-        kernel::xam::GetNuiInjectionState(),
-        kernel::xam::GetNuiTrackedSkeletonCount(),
-        kernel::xam::GetEngagedNuiTrackingId(),
-        static_cast<uint32_t>(context->lr));
-  }
   const uint32_t result =
       valid_arguments ? (injected ? 0u : kNuiFrameNoData) : 0x80070057u;
   if (injected) {
@@ -1292,15 +1279,6 @@ uint32_t HandleNuiSkeletonTrackingEnable(cpu::ppc::PPCContext* context) {
   const uint32_t flags = static_cast<uint32_t>(context->r[4]);
   const uint32_t result =
       kernel::xam::ConfigureNuiSkeletonTracking(event_handle, flags);
-  static std::atomic<uint32_t> enable_calls{0};
-  const uint32_t n = enable_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 8 || (n & (n - 1)) == 0) {
-    XELOGW(
-        "NUI skeleton tracking enable #{} @ {:08X}: hEvent={:08X} "
-        "flags={:08X}",
-        n, g_nui_skeleton_tracking_enable_hook.load(std::memory_order_relaxed),
-        event_handle, flags);
-  }
   return result;
 }
 
@@ -1337,17 +1315,6 @@ uint32_t HandleNuiImageStreamOpen(cpu::ppc::PPCContext* context,
       frame_limit <= kNuiImageStreamFrameLimitMaximum &&
       !(frame_flags & ~kNuiImageStreamFlagSuppressNoFrameData) &&
       NuiScanRangeWritable(memory, stream_out, sizeof(uint32_t));
-
-  static std::atomic<uint32_t> open_calls{0};
-  const uint32_t n = open_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 16 || (n & (n - 1)) == 0 || valid_arguments) {
-    XELOGW(
-        "NUI image open #{} @ {:08X}: type={} res={} flags={:08X} "
-        "limit={} event={:08X} out={:08X} emulated={}",
-        n, g_nui_image_stream_open_hook.load(std::memory_order_relaxed),
-        image_type, resolution, frame_flags, frame_limit, event_handle,
-        stream_out, valid_arguments ? 1 : 0);
-  }
 
   if (!valid_arguments) {
     return 0x80070057u;
@@ -1398,18 +1365,6 @@ uint32_t HandleNuiImageStreamGetNextFrame(cpu::ppc::PPCContext* context,
     }
   }
 
-  static std::atomic<uint32_t> get_calls{0};
-  const uint32_t n = get_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 16 || (n & (n - 1)) == 0) {
-    XELOGW(
-        "NUI image getter #{} @ {:08X}: stream={:08X} wait={} "
-        "type={} res={} event={:08X} ppFrame={:08X} node={:08X} "
-        "result={:08X} lr={:08X}",
-        n,
-        g_nui_image_stream_get_next_frame_hook.load(std::memory_order_relaxed),
-        stream, wait_ms, image_type, resolution, event_handle, frame_out, node,
-        result, static_cast<uint32_t>(context->lr));
-  }
   return result;
 }
 
@@ -1429,15 +1384,6 @@ uint32_t HandleNuiImageStreamReleaseFrame(cpu::ppc::PPCContext* context) {
     return 0x80070057u;
   }
 
-  static std::atomic<uint32_t> release_calls{0};
-  const uint32_t n = release_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n <= 16 || (n & (n - 1)) == 0) {
-    XELOGW(
-        "NUI image release #{} @ {:08X}: stream={:08X} frame={:08X} "
-        "type={} res={} skipped lr={:08X}",
-        n, g_nui_image_stream_release_frame_hook.load(std::memory_order_relaxed),
-        stream, frame, image_type, resolution, static_cast<uint32_t>(context->lr));
-  }
   return 0;
 }
 

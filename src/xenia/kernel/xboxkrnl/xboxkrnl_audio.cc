@@ -105,9 +105,6 @@ void MecDriverLoop() {
       uint64_t args[] = {callback_arg};
       kernel_state()->processor()->Execute(self->thread_state(), callback, args,
                                            xe::countof(args));
-      if (cvars::xam_nui_log_voice && (ticks % 250) == 0) {
-        XELOGI("[voice] MEC callback driven (tick {})", ticks);
-      }
       ++ticks;
     }
     const int32_t interval_ms = cvars::xam_voice_mec_pump_interval_ms;

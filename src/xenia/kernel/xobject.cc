@@ -473,18 +473,7 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
         // (e.g. xeKeWaitForSingleObject) then treats the wait as abandoned and
         // continues. Some titles legitimately KeInitialize/wait on in-memory
         // timers (e.g. JD2019's NUI init at boot), so don't hard-assert in debug
-        // and crash; log once per type and return null to match release.
-        {
-          static std::atomic<uint64_t> logged_types{0};
-          const uint64_t bit = (as_type >= 0 && as_type < 64)
-                                   ? (uint64_t(1) << as_type)
-                                   : 0;
-          if (!bit || !(logged_types.fetch_or(bit) & bit)) {
-            XELOGW("GetNativeObject: unmodelled dispatcher type {}, returning "
-                   "null (wait will be treated as abandoned)",
-                   as_type);
-          }
-        }
+        // and crash; return null to match release.
         result = nullptr;
     }
     // Stash pointer in struct.

@@ -797,35 +797,17 @@ DECLARE_XBOXKRNL_EXPORT1(IoDeleteDevice, kFileSystem, kStub);
 // undefined extern returned NULL (no IRP), so the cache mount failed and titles
 // that stage decompressed data through the cache (e.g. JD2019's NUI databases)
 // could not proceed. These mirror the older working behaviour.
-void LogIoCompatibilityCall(const char* name, uint32_t r3, uint32_t r4,
-                            uint32_t r5, uint32_t r6, uint32_t r7, uint32_t r8) {
-  static std::atomic<uint32_t> call_count{0};
-  const uint32_t call = call_count.fetch_add(1, std::memory_order_relaxed);
-  if (call < 128 || (call & 0x3FF) == 0) {
-    XELOGW(
-        "{} compatibility stub: r3={:08X}, r4={:08X}, r5={:08X}, r6={:08X}, "
-        "r7={:08X}, r8={:08X}",
-        name, r3, r4, r5, r6, r7, r8);
-  }
-}
-
 dword_result_t IoDismountVolume_entry(unknown_t device_object) {
-  LogIoCompatibilityCall("IoDismountVolume", uint32_t(device_object), 0, 0, 0, 0,
-                         0);
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(IoDismountVolume, kFileSystem, kStub);
 
 dword_result_t IoDismountVolumeByFileHandle_entry(dword_t file_handle) {
-  LogIoCompatibilityCall("IoDismountVolumeByFileHandle", uint32_t(file_handle),
-                         0, 0, 0, 0, 0);
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(IoDismountVolumeByFileHandle, kFileSystem, kStub);
 
 dword_result_t IoDismountVolumeByName_entry(pointer_t<X_ANSI_STRING> name) {
-  LogIoCompatibilityCall("IoDismountVolumeByName", name.guest_address(), 0, 0, 0,
-                         0, 0);
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(IoDismountVolumeByName, kFileSystem, kStub);
@@ -835,12 +817,6 @@ dword_result_t IoBuildDeviceIoControlRequest_entry(
     dword_t input_buffer_len, lpvoid_t output_buffer, dword_t output_buffer_len,
     dword_t internal_device_io_control, unknown_t event,
     unknown_t io_status_block) {
-  LogIoCompatibilityCall(
-      "IoBuildDeviceIoControlRequest", uint32_t(io_control_code),
-      uint32_t(device_object), input_buffer.guest_address(),
-      uint32_t(input_buffer_len), output_buffer.guest_address(),
-      uint32_t(output_buffer_len));
-
   if (output_buffer && output_buffer_len) {
     std::memset(static_cast<uint8_t*>(output_buffer), 0, output_buffer_len);
   }
@@ -868,25 +844,17 @@ dword_result_t IoBuildDeviceIoControlRequest_entry(
 DECLARE_XBOXKRNL_EXPORT1(IoBuildDeviceIoControlRequest, kFileSystem, kStub);
 
 dword_result_t IoCallDriver_entry(unknown_t device_object, unknown_t irp) {
-  LogIoCompatibilityCall("IoCallDriver", uint32_t(device_object), uint32_t(irp),
-                         0, 0, 0, 0);
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(IoCallDriver, kFileSystem, kStub);
 
-void IoCompleteRequest_entry(unknown_t irp, unknown_t priority_boost) {
-  LogIoCompatibilityCall("IoCompleteRequest", uint32_t(irp),
-                         uint32_t(priority_boost), 0, 0, 0, 0);
-}
+void IoCompleteRequest_entry(unknown_t irp, unknown_t priority_boost) {}
 DECLARE_XBOXKRNL_EXPORT1(IoCompleteRequest, kFileSystem, kStub);
 
 dword_result_t IoInvalidDeviceRequest_entry(unknown_t device_object,
                                             unknown_t irp, unknown_t r5,
                                             unknown_t r6, unknown_t r7,
                                             unknown_t r8) {
-  LogIoCompatibilityCall("IoInvalidDeviceRequest", uint32_t(device_object),
-                         uint32_t(irp), uint32_t(r5), uint32_t(r6), uint32_t(r7),
-                         uint32_t(r8));
   return static_cast<X_STATUS>(0xC0000010u);  // STATUS_INVALID_DEVICE_REQUEST
 }
 DECLARE_XBOXKRNL_EXPORT1(IoInvalidDeviceRequest, kFileSystem, kStub);
@@ -895,11 +863,6 @@ dword_result_t IoSynchronousDeviceIoControlRequest_entry(
     dword_t io_control_code, unknown_t device_object, lpvoid_t input_buffer,
     dword_t input_buffer_len, lpvoid_t output_buffer, dword_t output_buffer_len,
     dword_t internal_device_io_control) {
-  LogIoCompatibilityCall(
-      "IoSynchronousDeviceIoControlRequest", uint32_t(io_control_code),
-      uint32_t(device_object), input_buffer.guest_address(),
-      uint32_t(input_buffer_len), output_buffer.guest_address(),
-      uint32_t(output_buffer_len));
   if (output_buffer && output_buffer_len) {
     std::memset(static_cast<uint8_t*>(output_buffer), 0, output_buffer_len);
   }

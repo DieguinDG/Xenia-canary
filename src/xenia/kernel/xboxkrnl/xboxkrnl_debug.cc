@@ -25,24 +25,11 @@ namespace xe {
 namespace kernel {
 namespace xboxkrnl {
 
-void LogEtxCall(const char* name, uint32_t r3, uint32_t r4, uint32_t r5,
-                uint32_t r6, uint32_t r7, uint32_t r8) {
-  static std::atomic<uint32_t> call_count{0};
-  const uint32_t call = call_count.fetch_add(1, std::memory_order_relaxed);
-  if (call < 128) {
-    XELOGI("{}: r3={:08X}, r4={:08X}, r5={:08X}, r6={:08X}, r7={:08X}, "
-           "r8={:08X}, result={:08X}",
-           name, r3, r4, r5, r6, r7, r8, X_STATUS_SUCCESS);
-  }
-}
-
-#define XBOXKRNL_ETX_STUB(name)                                             \
-  dword_result_t name##_entry(unknown_t r3, unknown_t r4, unknown_t r5,      \
+#define XBOXKRNL_ETX_STUB(name)                                            \
+  dword_result_t name##_entry(unknown_t r3, unknown_t r4, unknown_t r5,     \
                               unknown_t r6, unknown_t r7, unknown_t r8) {   \
-    LogEtxCall(#name, uint32_t(r3), uint32_t(r4), uint32_t(r5),             \
-               uint32_t(r6), uint32_t(r7), uint32_t(r8));                  \
-    return X_STATUS_SUCCESS;                                                \
-  }                                                                         \
+    return X_STATUS_SUCCESS;                                               \
+  }                                                                        \
   DECLARE_XBOXKRNL_EXPORT2(name, kDebug, kStub, kHighFrequency)
 
 XBOXKRNL_ETX_STUB(EtxConsumerDisableEventType);
