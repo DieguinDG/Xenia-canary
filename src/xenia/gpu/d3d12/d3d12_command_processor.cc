@@ -29,6 +29,15 @@
 #include "xenia/ui/d3d12/d3d12_presenter.h"
 #include "xenia/ui/d3d12/d3d12_util.h"
 
+DEFINE_bool(
+    nui_probe_silhouette_draw, false,
+    "Diagnostic: when a draw binds a linear 320x240 k_16 texture (the "
+    "Kinect NUI depth+player frame), log the vertex/pixel shader ucode "
+    "hashes, EDRAM render target and every texture fetch bound to that "
+    "draw. Combine with dump_shaders to capture the silhouette pixel "
+    "shader for offline analysis.",
+    "GPU");
+
 DEFINE_bool(d3d12_bindless, true,
             "Use bindless resources where available - may improve performance, "
             "but may make debugging more complicated.",
@@ -2667,6 +2676,54 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
            ? pixel_shader->GetUsedTextureMaskAfterTranslation()
            : 0);
   texture_cache_->RequestTextures(used_texture_mask);
+
+  if (cvars::nui_probe_silhouette_draw) {
+    uint32_t probe_mask = used_texture_mask;
+    uint32_t probe_index;
+    bool is_nui_depth_draw = false;
+    while (xe::bit_scan_forward(probe_mask, &probe_index)) {
+      probe_mask = xe::clear_lowest_bit(probe_mask);
+      xenos::xe_gpu_texture_fetch_t f = regs.GetTextureFetch(probe_index);
+      if (f.type == xenos::FetchConstantType::kTexture && !f.tiled &&
+          f.format == xenos::TextureFormat::k_16 &&
+          f.size_2d.width + 1 == 320 && f.size_2d.height + 1 == 240) {
+        is_nui_depth_draw = true;
+        break;
+      }
+    }
+    if (is_nui_depth_draw) {
+      static std::atomic<uint32_t> nui_probe_count{0};
+      uint32_t probe_n =
+          nui_probe_count.fetch_add(1, std::memory_order_relaxed);
+      if (probe_n < 16 || (probe_n & 511) == 0) {
+        auto rb_color_info = regs.Get<reg::RB_COLOR_INFO>();
+        XELOGI(
+            "NUI silhouette draw #{}: VS={:016X} PS={:016X} prim={} "
+            "index_count={} EDRAM RT0 tile={} fmt={}",
+            probe_n, vertex_shader->ucode_data_hash(),
+            pixel_shader ? pixel_shader->ucode_data_hash() : 0,
+            uint32_t(primitive_type), index_count,
+            uint32_t(rb_color_info.color_base),
+            uint32_t(rb_color_info.color_format));
+        uint32_t dump_mask = used_texture_mask;
+        uint32_t dump_index;
+        while (xe::bit_scan_forward(dump_mask, &dump_index)) {
+          dump_mask = xe::clear_lowest_bit(dump_mask);
+          xenos::xe_gpu_texture_fetch_t f = regs.GetTextureFetch(dump_index);
+          if (f.type != xenos::FetchConstantType::kTexture) {
+            continue;
+          }
+          XELOGI(
+              "  NUI silhouette draw tex[{}]: fmt={} {}x{} base={:08X} "
+              "tiled={} numfmt={} swizzle={:03X} endian={} exp_adjust={}",
+              dump_index, uint32_t(f.format), f.size_2d.width + 1,
+              f.size_2d.height + 1, f.base_address << 12, uint32_t(f.tiled),
+              uint32_t(f.num_format), uint32_t(f.swizzle),
+              uint32_t(f.endianness), int32_t(f.exp_adjust));
+        }
+      }
+    }
+  }
 
   // Bind the pipeline after configuring it and doing everything that may bind
   // other pipelines.

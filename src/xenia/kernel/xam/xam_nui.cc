@@ -4190,7 +4190,22 @@ void WriteNuiDepthTextureFetch(uint8_t* texture, uint32_t depth_base,
              (kNuiGpuRequestSize256Bit << 8) |
              (base_address_field << 12);
   fetch[2] = width_minus_one | (height_minus_one << 13);
+  // Real hardware honours num_format=integer above and returns the raw
+  // 0..65535 texel; Xenia's texture cache samples k_16 as R16_UNORM
+  // (normalized 0..1) and does not implement the unnormalized fetch mode
+  // (see the "Do NOT add integer DXGI formats" note in d3d12_texture_cache.h).
+  // Titles depend on the raw value: Dance Central 3's StreamRenderer
+  // silhouette pixel shader extracts the player index as
+  // trunc(frac(value/8)*8), which collapses to 0 (background) for a
+  // normalized sample, leaving the body invisible. The shader translators DO
+  // apply the fetch-constant exp_adjust (result *= 2^exp_adjust) at runtime,
+  // so bias by 2^16: (v/65535)*65536 = v + v/65535, and the extra (< 1.0)
+  // never crosses the trunc()/frac() boundaries these shaders use. Guest CPU
+  // readers of this constant (JD2019's converter, DC1's inlined LockRect)
+  // only decode base/dims and ignore exp_adjust.
+  const uint32_t exp_adjust_raw16 = 16;  // 6-bit signed field at bit 13.
   fetch[3] = kNuiGpuNumFormatInteger | (kNuiGpuSwizzleABGR << 1) |
+             (exp_adjust_raw16 << 13) |
              (kNuiGpuTextureFilterPoint << 19) |
              (kNuiGpuTextureFilterPoint << 21) |
              (kNuiGpuMipFilterBaseMap << 23) |
