@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "xenia/base/logging.h"
+#include "xenia/base/math.h"
 #include "xenia/memory.h"
 
 #if XE_PLATFORM_WIN32
@@ -415,27 +416,129 @@ constexpr uint32_t kNuiD3DTextureFormatOffset = 0x1C;
 // from the guest physical heap (page-aligned, so `>> 12` is exact) makes the
 // title's own arithmetic resolve to the very bytes the host writes, with no
 // guest code patched at all.
+// Titles read the sentinel's texture fetch constant base in TWO incompatible
+// ways, both proven from crash dumps and disassembly:
+//  - Just Dance 4's D3DTexture_LockRect treats it as a PHYSICAL address and
+//    resolves it through the physical alias, so the base must be physical for
+//    its camera/silhouette CPU reads (and the GPU requires physical anyway);
+//  - Just Dance 2014/2015 (and the 2016-2019 family) inline a reader that
+//    uses base << 12 DIRECTLY as a virtual pointer - with a plain physical
+//    base their boot thread memcpy's from unmapped memory and dies (JD15:
+//    AV at 0x1CE2D000, r5=0x2D000, PC=memcpy).
+// Satisfy all three consumers at once: allocate the pixels at physical
+// address P AND map a mirror of them at guest virtual address P. The fetch
+// base P is then simultaneously a valid physical address (GPU, JD4's alias
+// conversion) and a valid virtual pointer (the direct readers). The physical
+// pages are the primary copy; MirrorNuiImageBuffersToLowVirtual() refreshes
+// the low-virtual mirror after each camera/depth publish.
+struct NuiImageBufferMirror {
+  uint32_t primary;  // physical-heap virtual address (what the fill code uses)
+  uint32_t mirror;   // low virtual address == physical address of primary
+  uint32_t size;
+};
+std::mutex g_nui_image_buffer_mirrors_mutex;
+std::vector<NuiImageBufferMirror> g_nui_image_buffer_mirrors;
+
 uint32_t AllocNuiImageBuffer(Memory* memory, uint32_t size) {
   if (!memory || !size) {
     return 0;
   }
-  if (auto* heap = memory->LookupHeapByType(true, 4096)) {
+  const uint32_t aligned_size = xe::round_up(size, 0x1000u);
+  auto* physical_heap = memory->LookupHeapByType(true, 4096);
+  auto* virtual_heap = memory->LookupHeap(0x00001000u);
+  if (physical_heap && virtual_heap) {
+    const uint32_t host_offset = physical_heap->host_address_offset();
+    // Placement rules learned the hard way (a JD4 boot with five buffers):
+    //  - AllocFixed does NOT reliably fail on ranges overlapping our own
+    //    earlier allocations, so overlap avoidance must be OUR bookkeeping
+    //    (the mirrors registry) - five buffers once landed on one page.
+    //  - Stay away from the top of the 512 MiB space: 0x1FC00000+ is
+    //    framebuffer territory, and mirroring camera frames over the display
+    //    wedges the title at boot.
+    //  - Step by at least the aligned size (the 1.2 MiB colour buffer spans
+    //    more than one 1 MiB step).
+    std::lock_guard<std::mutex> lock(g_nui_image_buffer_mirrors_mutex);
+    const uint32_t step =
+        std::max<uint32_t>(0x100000u, xe::round_up(aligned_size, 0x100000u));
+    for (uint32_t physical = 0x19F00000u; physical >= 0x10000000u;
+         physical -= step) {
+      bool overlaps = false;
+      for (const auto& entry : g_nui_image_buffer_mirrors) {
+        if (physical < entry.mirror + entry.size &&
+            entry.mirror < physical + aligned_size) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) {
+        continue;
+      }
+      const uint32_t heap_virtual =
+          physical_heap->heap_base() + (physical - host_offset);
+      if (uint64_t(heap_virtual) + aligned_size > 0x100000000ull) {
+        continue;
+      }
+      if (!physical_heap->AllocFixed(
+              heap_virtual, aligned_size, 0x1000,
+              kMemoryAllocationReserve | kMemoryAllocationCommit,
+              kMemoryProtectRead | kMemoryProtectWrite)) {
+        continue;
+      }
+      if (!virtual_heap->AllocFixed(
+              physical, aligned_size, 0x1000,
+              kMemoryAllocationReserve | kMemoryAllocationCommit,
+              kMemoryProtectRead | kMemoryProtectWrite)) {
+        physical_heap->Release(heap_virtual);
+        continue;
+      }
+      g_nui_image_buffer_mirrors.push_back(
+          {heap_virtual, physical, aligned_size});
+      XELOGI(
+          "Kinect v1 NUI image buffer: {} bytes at {:08X} (physical {:08X}, "
+          "low-virtual mirror mapped)",
+          size, heap_virtual, physical);
+      return heap_virtual;
+    }
+  }
+  // No dual mapping available: plain physical keeps the GPU and JD4-style
+  // consumers working; direct virtual readers of the fetch base will not
+  // resolve it.
+  if (physical_heap) {
     uint32_t address = 0;
-    if (heap->Alloc(size, 4096,
-                    kMemoryAllocationReserve | kMemoryAllocationCommit,
-                    kMemoryProtectRead | kMemoryProtectWrite, false,
-                    &address)) {
+    if (physical_heap->Alloc(size, 4096,
+                             kMemoryAllocationReserve | kMemoryAllocationCommit,
+                             kMemoryProtectRead | kMemoryProtectWrite, false,
+                             &address)) {
+      XELOGW(
+          "Kinect v1 NUI: no dual-mapped placement for a {} byte image "
+          "buffer; direct virtual readers of the fetch base will fail",
+          size);
       return address;
     }
   }
-  // Better a working GPU path than no buffer at all; the CPU LockRect route
-  // then still depends on the interception in emulator.cc.
   XELOGW(
       "Kinect v1 NUI: no physical heap page for a {} byte image buffer; "
       "falling back to the system heap (the title's own LockRect will not "
       "resolve it)",
       size);
   return memory->SystemHeapAlloc(size, 4096);
+}
+
+// Refresh every low-virtual mirror from its physical primary. Called after
+// the depth/colour publishes so direct-pointer readers always see the frame
+// the GPU and the alias readers see.
+void MirrorNuiImageBuffersToLowVirtual(Memory* memory) {
+  if (!memory) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_nui_image_buffer_mirrors_mutex);
+  for (const auto& entry : g_nui_image_buffer_mirrors) {
+    const auto* src = memory->TranslateVirtual<const uint8_t*>(entry.primary);
+    auto* dst = memory->TranslateVirtual<uint8_t*>(entry.mirror);
+    if (src && dst) {
+      std::memcpy(dst, src, entry.size);
+    }
+  }
 }
 
 // The value a texture fetch constant's base field must hold for `guest_address`.
@@ -3111,6 +3214,7 @@ class KinectV1SkeletonRuntime {
         NotifyGpuMemoryWritten(written.first, written.second);
       }
     }
+    MirrorNuiImageBuffersToLowVirtual(memory);
     // The GPU samples THIS physical surface for the DC3/DC1 silhouette, NOT the
     // SystemHeapAlloc'd depth_color384 buffer above: the title's texture fetch
     // constant base (e.g. 0x302B9000) masks to a physical page (0x102B9000) that
@@ -3475,6 +3579,7 @@ class KinectV1SkeletonRuntime {
     if (yuv_addr) {
       NotifyGpuMemoryWritten(yuv_addr, kNuiColorWidth * kNuiColorHeight * 2);
     }
+    MirrorNuiImageBuffersToLowVirtual(memory);
     // Mirror the UYVY colour into the title's GPU-sampled colour surface: the
     // colour fetch base (0x301A3xxx) masks to a physical page (0x101A3xxx) that
     // d3d12_shared_memory backs + registers (log "NUI color surface backed").

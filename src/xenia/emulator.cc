@@ -817,6 +817,15 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
       // that the game never scores.
       {-0x00008640, -0x00009280, -0x00008F58, kJd4OpenSignature,
        std::size(kJd4OpenSignature)},
+      // Just Dance 2014 (555308C1) and Just Dance 2015 (555308CD). The very
+      // same nuiapi.lib build as Just Dance 4 above - Open/Get/Release are
+      // instruction-identical and keep the same spacing (get = open - 0xC40,
+      // release = open - 0x918) - but the link order puts the library just
+      // ahead of the skeleton getter instead of ~0x9000 before it. Verified
+      // in both titles' basefiles: JD14 getter 82A7A590 / open 82A797D0,
+      // JD15 getter 82AE49C0 / open 82AE3C00.
+      {-0x00000DC0, -0x00001A00, -0x000016D8, kJd4OpenSignature,
+       std::size(kJd4OpenSignature)},
   };
   for (const auto& layout : kLayouts) {
     const uint32_t open = skeleton_getter + layout.open_offset;
