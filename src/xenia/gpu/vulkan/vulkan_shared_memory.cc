@@ -425,11 +425,44 @@ bool VulkanSharedMemory::UploadRanges(
                                                        range_end_addr);
       if (start_access == xe::memory::PageAccess::kNoAccess ||
           end_access == xe::memory::PageAccess::kNoAccess) {
-        XELOGE(
-            "Vulkan shared memory: Invalid upload range {:08X} length {:08X}",
-            upload_range_start, upload_range_length);
-        successful = false;
-        break;
+        // Same NUI camera surfaces the Direct3D 12 path backs here: a Kinect
+        // title points a fetch at a physical page the NUI driver would DMA-fill
+        // on hardware, which the emulator never reserves, so it reads as
+        // unmapped. Back it and register it for the runtime fill, otherwise the
+        // depth silhouette and the colour camera stay black on Vulkan while
+        // working on Direct3D 12.
+        const uint32_t length_bytes = upload_range_length << page_size_log2();
+        // Depth: 320x240 16-bit padded to 384 px wide (~0x2D000). Colour:
+        // 640x480 packed 16-bit YUV (0x96000).
+        const bool is_depth_size =
+            length_bytes >= 0x2C000 && length_bytes <= 0x2F000;
+        const bool is_color_size =
+            length_bytes >= 0x95000 && length_bytes <= 0x97000;
+        bool backed = false;
+        if ((is_depth_size || is_color_size) &&
+            memory().GetPhysicalHeap()->AllocFixed(
+                range_start_addr, length_bytes, 1u << page_size_log2(),
+                xe::kMemoryAllocationReserve | xe::kMemoryAllocationCommit,
+                xe::kMemoryProtectRead | xe::kMemoryProtectWrite)) {
+          if (is_depth_size) {
+            memory().SetNuiTitleDepthSurface(range_start_addr, length_bytes);
+          } else {
+            memory().SetNuiTitleColorSurface(range_start_addr, length_bytes);
+          }
+          XELOGW(
+              "NUI {} surface backed + registered for runtime fill: {:08X} "
+              "length {:08X}",
+              is_depth_size ? "depth" : "color", range_start_addr,
+              length_bytes);
+          backed = true;
+        }
+        if (!backed) {
+          XELOGE(
+              "Vulkan shared memory: Invalid upload range {:08X} length {:08X}",
+              upload_range_start, upload_range_length);
+          successful = false;
+          break;
+        }
       }
     }
 

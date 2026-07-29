@@ -88,6 +88,15 @@ DEFINE_bool(xam_nui_silhouette_segment, true,
             "affects the silhouette buffer, not skeleton tracking. Disable to "
             "feed the raw full-room depth.",
             "Kernel");
+DEFINE_bool(xam_nui_depth_test_pattern, false,
+            "Diagnostic: replace the depth+player stream with a full-frame "
+            "gradient, every pixel marked as player 1. Titles that read our "
+            "depth buffer then draw an unmistakable ramp where the silhouette "
+            "belongs. Use it to tell apart 'the title never reads our buffer' "
+            "(nothing appears - the fetch-constant base or stream type is "
+            "wrong) from 'it reads it but the contents are wrong' (the ramp "
+            "appears). Leave off for normal play.",
+            "Kernel");
 DEFINE_bool(xam_nui_dc3_camera_dispatch, false,
             "Dance Central 3 (title 373307D9) only. DC3 uses a push camera "
             "model: it registers depth buffers via the _NUICAM opcode 0x05 and "
@@ -102,6 +111,53 @@ DEFINE_bool(xam_nui_jd4_camera_experiment, true,
             "push/DMA model and polls the _NUICAM opcode 0x24 for a ready frame. "
             "When set, 0x24 reports a frame ready in a rotating buffer so JD4 "
             "consumes the host-filled silhouette buffers.",
+            "Kernel");
+DEFINE_bool(xam_nui_jd4_force_bind_gate, false,
+            "Just Dance 4 (title 555308B5) only, EXPERIMENTAL. JD4's "
+            "player-skeleton binding is gated on an internal NTL 'active' flag "
+            "(flags+0x764 bit 0x08000000) that never gets set under Xenia, so a "
+            "tracked player is never bound to an active player slot. When set, "
+            "forces that bit on while a body is tracked, to test whether the "
+            "game then makes the player active/scored. Off by default.",
+            "Kernel");
+DEFINE_bool(xam_nui_jd4_force_coach0, false,
+            "Just Dance 4 (title 555308B5) only. JD4's lobby allocates a coach "
+            "slot per player with a running counter and, for a single Kinect "
+            "player here, lands on coach 4 - one past the song's four dancer "
+            "slots (0..3), so the song polls all four, finds nobody, and never "
+            "scores a move. When set, that one assignment is pinned to coach 0. "
+            "Solo only: with several local players they would all collapse onto "
+            "the first slot. Tested and it did NOT help: the write that lands on entry "
+            "4 comes from another site inside KinectPlayerMapping, not from the "
+            "lobby, so this is off by default.",
+            "Kernel");
+DEFINE_bool(xam_nui_jd4_hand_join_assist, true,
+            "Just Dance 4 (title 555308B5) only. JD4 promotes a tracked body to "
+            "an active player only after a raised-hand gesture holds for 7 "
+            "consecutive frames, and its test (JD4_f.xex 0x881FF528) asks for a "
+            "hand more than 0.40 m ABOVE THE SENSOR - a threshold that only "
+            "means 'raised' at the sensor height the console assumed. When set, "
+            "the same gesture is measured against the player's own shoulder "
+            "line, so it works at any sensor height.",
+            "Kernel");
+DEFINE_bool(xam_nui_jd4_camera_dispatch, true,
+            "Just Dance 4 (title 555308B5) only. JD4 drives the Kinect camera "
+            "with the XStudio PUSH model: it registers its own frame buffers "
+            "and expects the driver to deliver each frame by CALLING the stream "
+            "callback it registered, never using the pull path Xenia emulates "
+            "for the other Just Dance titles - so it receives no camera image "
+            "at all. When set, the host calls that callback per depth frame, "
+            "exactly as the camera driver would.",
+            "Kernel");
+DEFINE_bool(xam_nui_jd4_force_engage, true,
+            "Just Dance 4 (title 555308B5) only, EXPERIMENTAL. JD4's NTL only "
+            "commits to a dancer once a skeleton slot stays a 'candidate' for "
+            "0.2s, and its candidate test compares the body against a fixed "
+            "reference pose (weighted dot ratio > 0.96) that a real Kinect v1 "
+            "body never reaches (measured 0.86-0.88), so the engagement never "
+            "latches and the multiplexer keeps searching forever. When set, "
+            "holds the hysteresis timer of every TRACKED slot at the title's "
+            "own cap so its engage function latches the tracking id itself.",
             "Kernel");
 DEFINE_bool(
     xam_nui_gravity_from_floor, true,
@@ -124,6 +180,47 @@ DEFINE_bool(
     "scoring holds that floor-derived up vector across floor-plane dropouts "
     "instead of drifting toward accelerometer bias. Enable only for diagnostics "
     "or setups where the SDK never reports a usable floor plane.",
+    "Kernel");
+DEFINE_bool(
+    xam_nui_multiplayer_identity, true,
+    "Give every body the Kinect reports its own player identity instead of "
+    "naming a single one. The XDK documents NUI_SKELETON_DATA.dwEnrollmentIndex "
+    "and dwUserIndex as the fields a title reads to tell one player from "
+    "another (dwUserIndex is 'a value between 0 and 3' when the skeleton is "
+    "bound to a signed-in user, XUSER_INDEX_NONE otherwise). Xenia used to fill "
+    "them in for one chosen body and report 'no enrollment, no user' for every "
+    "other tracked body, so every player slot a multi-player title asked about "
+    "resolved to the same person - three dancers ended up sharing one "
+    "silhouette and one camera feed. Each body now keeps a stable slot (and "
+    "therefore a stable enrollment index) across the tracking-id churn the "
+    "sensor produces, and the per-player XAM identity exports answer about the "
+    "player they were asked about. Disable to go back to the single-player "
+    "behaviour.",
+    "Kernel");
+DEFINE_double(
+    xam_nui_player_slot_grace_seconds, 30.0,
+    "How long a player keeps their identity (enrollment index / player slot) "
+    "after the sensor stops reporting them. Kinect v1 loses a body constantly - "
+    "a measured Dance Central session alone in the room dropped the player for "
+    "3 s and then 20.8 s, and each recovery came back under a brand new "
+    "tracking id, exactly as the XDK warns ('a given player is not synonymous "
+    "with a particular tracking ID'). If the slot expires in between, the title "
+    "sees a stranger and restarts whatever it had bound to that player. Within "
+    "the grace window a body reappearing at roughly the same spot reclaims its "
+    "old slot, so a longer window makes that reclaim MORE effective, not less. "
+    "Set to 0 to release a slot as soon as the body is gone.",
+    "Kernel");
+DEFINE_bool(
+    xam_nui_skeleton_poll_backoff, true,
+    "Throttle a title that busy-spins on the NUI skeleton getter. Titles poll "
+    "NuiSkeletonGetNextFrame with a zero timeout in a tight loop; a measured "
+    "Dance Central session hit 31337 calls per second against a sensor that "
+    "produces 30 frames per second, so 999 of every 1000 calls returned "
+    "E_NUI_FRAME_NO_DATA. That burns a core for nothing and starves the host "
+    "sensor poller, which is a prime suspect for the sensor dropping the player "
+    "in the first place. When set, a guest thread that keeps getting no-data "
+    "sleeps briefly between polls. Disable if a title misbehaves when its poll "
+    "loop is slowed down.",
     "Kernel");
 DEFINE_bool(xam_nui_drive_tracked_skeletons, false,
             "Drive the Windows Kinect v1 SDK body segmentation the same way "

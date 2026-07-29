@@ -8,8 +8,18 @@
 */
 
 #include <algorithm>
+#include <array>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
 
+#include "xenia/base/cvar.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/string_util.h"
 #include "xenia/base/platform.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -29,6 +39,26 @@ extern "C" {
 #include "third_party/FFmpeg/libavutil/sha512.h"
 #include "third_party/aes_128/aes.h"
 }
+
+DEFINE_string(
+    xekeys_derived_key_file, "",
+    "Path to a file supplying the keys the hypervisor derives in "
+    "XeKeysSetKey, for titles that decrypt disc data with them (Dance Central "
+    "2/3, Rock Band). One mapping per line, 'suppliedkeyhex = derivedkeyhex', "
+    "32 hex digits each, '#' for comments. Leave blank to store the supplied "
+    "key verbatim, which is correct for titles that only round-trip their own "
+    "key. Xenia ships no key material; obtain the values from your own "
+    "console.",
+    "Kernel");
+
+DEFINE_string(
+    xekeys_hv_key_material_file, "",
+    "Path to a 1794-byte dump of the hypervisor key material XeKeysSetKey "
+    "hashes the title's key against, which lets Xenia derive the slot key for "
+    "any title instead of needing one precomputed entry per key in "
+    "xekeys_derived_key_file. See the comment above XeKeysHvSetTitleKey for the "
+    "layout. Xenia ships no key material; dump it from your own console.",
+    "Kernel");
 
 namespace xe {
 namespace kernel {
@@ -1093,6 +1123,373 @@ dword_result_t XeKeysAesCbcUsingKey_entry(lpvoid_t obscured_key,
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(XeKeysAesCbcUsingKey, kNone, kImplemented);
+
+// Volatile per-title key slots. XeKeysSetKey loads a key into one of the
+// keyvault's scratch slots, which the title then uses via XeKeysAesCbc without
+// ever being able to read the key back. Titles address these slots as
+// 0xE0..0xE7 (XAPI's wrappers take an index 0-7 and add 0xE0).
+//
+// On hardware the hypervisor does NOT store the supplied key verbatim: it
+// derives the slot key with
+//
+//     slot_key = XeCryptHmacSha(supplied_key, <fixed hypervisor key material>)
+//                    truncated to 0x10 bytes
+//
+// where the message is a fixed concatenation of hypervisor globals seeded from
+// the 1BL (public key, encryption key, salt, static key buffer, XEX2/DVD/
+// syslink keys, ...). It is the same on every retail console, which is exactly
+// why a Corona freeBOOT bug that pointed at the wrong 1BL address broke Rock
+// Band and Dance Central identically on all affected consoles ("the eternal
+// loading bug", fixed on hardware by the CoronaKeysFix dashlaunch plugin).
+//
+// Two kinds of title use this pair:
+//
+//  * Titles that set a key and then both encrypt and decrypt with it. The
+//    derivation cancels out, so storing the key verbatim is already correct.
+//  * Titles that decrypt data shipped on the disc - Dance Central 2 and 3 unwrap
+//    a content key this way while loading, using four wrapped keys baked into
+//    the executable (identical in both games). For these, the verbatim key
+//    produces garbage and the title loops forever on its loading screen.
+//
+// Every input to the derivation is the same on all retail consoles - the values
+// that look console-specific (the CPU security key and the four keys derived
+// from it) are constants of the retail security model, which is why one wrong
+// pointer in a hacked hypervisor broke the same games on every affected
+// console. So the derivation is a pure function of the supplied key, and
+// XeKeysHvSetTitleKey below reproduces it exactly, given the key material to
+// hash against.
+//
+// That key material is not shipped here; point xekeys_hv_key_material_file at a
+// dump of it (see kHvKeyMaterialSize for the layout) and every title that uses
+// these slots works. xekeys_derived_key_file is the shortcut for when you have
+// only the finished slot keys and not the material they came from.
+constexpr uint32_t kVolatileKeySlotFirst = 0xE0;
+constexpr uint32_t kVolatileKeySlotCount = 9;  // 0xE0..0xE8
+constexpr uint32_t kVolatileKeySize = 16;
+
+using XeKey16 = std::array<uint8_t, kVolatileKeySize>;
+
+static std::mutex volatile_key_mutex;
+static std::array<XeKey16, kVolatileKeySlotCount> volatile_keys = {};
+static std::array<bool, kVolatileKeySlotCount> volatile_key_set = {};
+// Whether the slot holds a real derived key or just the supplied key, so a
+// title decrypting with a key we know to be wrong can say so instead of
+// hanging silently.
+static std::array<bool, kVolatileKeySlotCount> volatile_key_derived = {};
+
+static bool VolatileKeySlotIndex(uint32_t key, uint32_t* out_index) {
+  if (key < kVolatileKeySlotFirst ||
+      key >= kVolatileKeySlotFirst + kVolatileKeySlotCount) {
+    return false;
+  }
+  *out_index = key - kVolatileKeySlotFirst;
+  return true;
+}
+
+static std::string XeKeyToHex(const XeKey16& key) {
+  std::string out;
+  out.reserve(key.size() * 2);
+  for (uint8_t b : key) {
+    out += fmt::format("{:02x}", b);
+  }
+  return out;
+}
+
+static bool XeKeyFromHex(std::string_view raw_hex, XeKey16* out_key) {
+  // Tolerate the separators these values are usually pasted with.
+  std::string hex;
+  hex.reserve(raw_hex.size());
+  for (char c : raw_hex) {
+    if (c == ' ' || c == '\t' || c == '-' || c == ':' || c == ',') {
+      continue;
+    }
+    hex += c;
+  }
+  if (hex.size() != out_key->size() * 2) {
+    return false;
+  }
+  for (size_t i = 0; i < out_key->size(); ++i) {
+    uint32_t value = 0;
+    for (size_t j = 0; j < 2; ++j) {
+      const char c = hex[i * 2 + j];
+      uint32_t digit;
+      if (c >= '0' && c <= '9') {
+        digit = c - '0';
+      } else if (c >= 'a' && c <= 'f') {
+        digit = c - 'a' + 10;
+      } else if (c >= 'A' && c <= 'F') {
+        digit = c - 'A' + 10;
+      } else {
+        return false;
+      }
+      value = (value << 4) | digit;
+    }
+    (*out_key)[i] = static_cast<uint8_t>(value);
+  }
+  return true;
+}
+
+// supplied key (hex) -> derived slot key, loaded once from
+// cvars::xekeys_derived_key_file.
+static const std::map<std::string, XeKey16>& XeKeysDerivedKeyTable() {
+  static std::map<std::string, XeKey16> table;
+  static std::once_flag loaded;
+  std::call_once(loaded, []() {
+    if (cvars::xekeys_derived_key_file.empty()) {
+      return;
+    }
+    std::ifstream file(xe::to_path(cvars::xekeys_derived_key_file));
+    if (!file) {
+      XELOGW("XeKeysSetKey: could not open xekeys_derived_key_file '{}'",
+             cvars::xekeys_derived_key_file);
+      return;
+    }
+    std::string line;
+    size_t line_number = 0;
+    while (std::getline(file, line)) {
+      ++line_number;
+      const size_t comment = line.find('#');
+      if (comment != std::string::npos) {
+        line.erase(comment);
+      }
+      const size_t split = line.find('=');
+      if (split == std::string::npos) {
+        if (!xe::string_util::trim(line).empty()) {
+          XELOGW("XeKeysSetKey: ignoring malformed line {} of '{}'",
+                 line_number, cvars::xekeys_derived_key_file);
+        }
+        continue;
+      }
+      const std::string supplied =
+          xe::string_util::trim(line.substr(0, split));
+      const std::string derived = xe::string_util::trim(line.substr(split + 1));
+      XeKey16 supplied_key;
+      XeKey16 derived_key;
+      if (!XeKeyFromHex(supplied, &supplied_key) ||
+          !XeKeyFromHex(derived, &derived_key)) {
+        XELOGW("XeKeysSetKey: ignoring malformed line {} of '{}'", line_number,
+               cvars::xekeys_derived_key_file);
+        continue;
+      }
+      table[XeKeyToHex(supplied_key)] = derived_key;
+    }
+    XELOGI("XeKeysSetKey: loaded {} derived key(s) from '{}'", table.size(),
+           cvars::xekeys_derived_key_file);
+  });
+  return table;
+}
+
+// The hypervisor's SetTitleKey (0x3B10 in kernel 17559) HMAC-SHA1s a fixed
+// concatenation of its key material, keyed by the title's key, and keeps the
+// first 16 bytes of the digest as the slot key:
+//
+//   gPublicKey1BL         0x110      offset 0x000
+//   gEncryptionKey1BL     0x010      offset 0x110
+//   gSalt1BL              0x00A      offset 0x120
+//   gCpuSecurityKey       0x008      offset 0x12A
+//   gStaticKeyBuffer      0x590      offset 0x132
+//   gXex2Key              0x010      offset 0x6C2
+//   gDvdAuthKey           0x010      offset 0x6D2
+//   roamableObfuscationKey 0x010     offset 0x6E2
+//   gXplatSyslinkKey      0x010      offset 0x6F2
+//
+// Because it is hashed as one run of bytes in that order, the file is simply
+// those buffers concatenated - 0x702 bytes, in that order, with no header.
+constexpr size_t kHvKeyMaterialSize = 0x702;
+constexpr size_t kHvKeyMaterialXex2KeyOffset = 0x6C2;
+
+// The XEX2 retail key sits inside the material at a known offset and Xenia
+// already knows its value (see xe_xex2_retail_key in cpu/xex_module.cc), so a
+// dump that is truncated, byte-swapped or assembled in the wrong order can be
+// rejected instead of silently deriving wrong keys for the rest of the session.
+constexpr uint8_t kXex2RetailKey[kVolatileKeySize] = {
+    0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x28, 0xFD, 0xC3,
+    0x40, 0x58, 0x3F, 0xBB, 0x08, 0x96, 0xBF, 0x91};
+
+static void HostHmacSha1(const uint8_t* key, size_t key_size,
+                         const uint8_t* message, size_t message_size,
+                         uint8_t* out_digest) {
+  uint8_t padded_key[64] = {};
+  if (key_size > sizeof(padded_key)) {
+    sha1::SHA1 key_sha;
+    key_sha.processBytes(key, key_size);
+    key_sha.finalize(padded_key);
+  } else {
+    std::copy_n(key, key_size, padded_key);
+  }
+
+  uint8_t inner_pad[64];
+  uint8_t outer_pad[64];
+  for (size_t i = 0; i < sizeof(padded_key); ++i) {
+    inner_pad[i] = padded_key[i] ^ 0x36;
+    outer_pad[i] = padded_key[i] ^ 0x5C;
+  }
+
+  uint8_t inner_digest[0x14];
+  sha1::SHA1 inner;
+  inner.processBytes(inner_pad, sizeof(inner_pad));
+  inner.processBytes(message, message_size);
+  inner.finalize(inner_digest);
+
+  sha1::SHA1 outer;
+  outer.processBytes(outer_pad, sizeof(outer_pad));
+  outer.processBytes(inner_digest, sizeof(inner_digest));
+  outer.finalize(out_digest);
+}
+
+// The key material, loaded once from cvars::xekeys_hv_key_material_file. Empty
+// if unconfigured or rejected.
+static const std::vector<uint8_t>& XeKeysHvKeyMaterial() {
+  static std::vector<uint8_t> material;
+  static std::once_flag loaded;
+  std::call_once(loaded, []() {
+    if (cvars::xekeys_hv_key_material_file.empty()) {
+      return;
+    }
+    std::ifstream file(xe::to_path(cvars::xekeys_hv_key_material_file),
+                       std::ios::binary);
+    if (!file) {
+      XELOGW("XeKeysSetKey: could not open xekeys_hv_key_material_file '{}'",
+             cvars::xekeys_hv_key_material_file);
+      return;
+    }
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)),
+                              std::istreambuf_iterator<char>());
+    if (data.size() != kHvKeyMaterialSize) {
+      XELOGE(
+          "XeKeysSetKey: xekeys_hv_key_material_file '{}' is {} bytes, expected "
+          "{}; ignoring it.",
+          cvars::xekeys_hv_key_material_file, data.size(), kHvKeyMaterialSize);
+      return;
+    }
+    if (!std::equal(std::begin(kXex2RetailKey), std::end(kXex2RetailKey),
+                    data.begin() + kHvKeyMaterialXex2KeyOffset)) {
+      XELOGE(
+          "XeKeysSetKey: xekeys_hv_key_material_file '{}' does not carry the "
+          "XEX2 retail key at offset 0x{:X}, so the buffers are in the wrong "
+          "order or the dump is not from a retail hypervisor; ignoring it.",
+          cvars::xekeys_hv_key_material_file, kHvKeyMaterialXex2KeyOffset);
+      return;
+    }
+    material = std::move(data);
+    XELOGI("XeKeysSetKey: loaded hypervisor key material from '{}'",
+           cvars::xekeys_hv_key_material_file);
+  });
+  return material;
+}
+
+// Reproduces the hypervisor's SetTitleKey. Returns false when no key material
+// is configured.
+static bool XeKeysHvSetTitleKey(const XeKey16& supplied, XeKey16* out_key) {
+  const std::vector<uint8_t>& material = XeKeysHvKeyMaterial();
+  if (material.empty()) {
+    return false;
+  }
+  uint8_t digest[0x14];
+  HostHmacSha1(supplied.data(), supplied.size(), material.data(),
+               material.size(), digest);
+  std::copy_n(digest, out_key->size(), out_key->begin());
+  return true;
+}
+
+dword_result_t XeKeysSetKey_entry(dword_t key, lpvoid_t key_buffer,
+                                  dword_t key_size) {
+  uint32_t index;
+  if (!VolatileKeySlotIndex(key, &index)) {
+    XELOGW("XeKeysSetKey: slot 0x{:04X} is not a volatile key slot",
+           static_cast<uint32_t>(key));
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  if (!key_buffer || key_size != kVolatileKeySize) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
+  XeKey16 supplied;
+  std::memcpy(supplied.data(), key_buffer, kVolatileKeySize);
+  const std::string supplied_hex = XeKeyToHex(supplied);
+
+  XeKey16 slot_key = supplied;
+  bool derived = true;
+  const auto& table = XeKeysDerivedKeyTable();
+  const auto it = table.find(supplied_hex);
+  if (it != table.end()) {
+    // An explicit mapping wins: it came from real hardware, so it is the one
+    // value that cannot be wrong.
+    slot_key = it->second;
+  } else if (XeKeysHvSetTitleKey(supplied, &slot_key)) {
+    // Logged so the derived value can be pinned in xekeys_derived_key_file
+    // later, or compared against a console.
+    XELOGD("XeKeysSetKey: derived {} -> {}", supplied_hex,
+           XeKeyToHex(slot_key));
+  } else {
+    // Only a problem for titles that decrypt data they shipped; harmless for
+    // titles that round-trip their own key. Log the lookup key so it can be
+    // added to the file if this title turns out to need it.
+    XELOGW(
+        "XeKeysSetKey: no key material to derive from, storing {} verbatim. If "
+        "this title hangs, set xekeys_hv_key_material_file (or supply the "
+        "derived key directly via xekeys_derived_key_file).",
+        supplied_hex);
+    derived = false;
+  }
+
+  std::lock_guard<std::mutex> lock(volatile_key_mutex);
+  volatile_keys[index] = slot_key;
+  volatile_key_set[index] = true;
+  volatile_key_derived[index] = derived;
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysSetKey, kNone, kImplemented);
+
+dword_result_t XeKeysAesCbc_entry(dword_t key, lpvoid_t inp_ptr,
+                                  dword_t inp_size, lpvoid_t out_ptr,
+                                  lpvoid_t feed_ptr, dword_t encrypt) {
+  uint32_t index;
+  if (!VolatileKeySlotIndex(key, &index)) {
+    XELOGW("XeKeysAesCbc: slot 0x{:04X} is not a volatile key slot",
+           static_cast<uint32_t>(key));
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
+  uint8_t aes_key[kVolatileKeySize];
+  bool key_is_derived;
+  {
+    std::lock_guard<std::mutex> lock(volatile_key_mutex);
+    if (!volatile_key_set[index]) {
+      XELOGW("XeKeysAesCbc: slot 0x{:04X} used before XeKeysSetKey",
+             static_cast<uint32_t>(key));
+      return X_STATUS_UNSUCCESSFUL;
+    }
+    std::memcpy(aes_key, volatile_keys[index].data(), kVolatileKeySize);
+    key_is_derived = volatile_key_derived[index];
+  }
+
+  // Titles do not check this: Dance Central unwraps its audio key here, gets
+  // noise, allocates its decode buffers and then waits forever for audio that
+  // never arrives - an endless loading screen with no other symptom. Say it
+  // once, so the cause has a name.
+  if (!key_is_derived) {
+    static std::once_flag warned;
+    std::call_once(warned, []() {
+      XELOGE(
+          "XeKeysAesCbc: decrypting with a key the hypervisor would have "
+          "derived, so the result is wrong and the title may hang here "
+          "(Dance Central / Rock Band do). Set xekeys_hv_key_material_file or "
+          "xekeys_derived_key_file.");
+    });
+  }
+
+  // The feed (IV) is optional; callers that pass none start from a zero IV.
+  // XeCryptAesCbc always writes through it, so give it somewhere to write.
+  uint8_t local_feed[kVolatileKeySize] = {};
+  lpvoid_t feed = feed_ptr ? feed_ptr : lpvoid_t(local_feed);
+
+  XECRYPT_AES_STATE aes;
+  XeCryptAesKey_entry(&aes, aes_key);
+  XeCryptAesCbc_entry(&aes, inp_ptr, inp_size, out_ptr, feed, encrypt);
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysAesCbc, kNone, kImplemented);
 
 dword_result_t XeKeysObscureKey_entry(lpvoid_t input, lpvoid_t output) {
   // Based on HvxKeysObscureKey

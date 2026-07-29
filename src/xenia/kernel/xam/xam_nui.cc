@@ -82,11 +82,239 @@ constexpr uint32_t kNuiSkeletonTrackingValidFlags =
     kNuiSkeletonTrackingFlagSuppressNoFrameData |
     kNuiSkeletonTrackingFlagTitleSetsTrackedSkeletons |
     kNuiSkeletonTrackingFlagEnableSeatedSupport;
+// XDK NUI_SKELETON_DATA documents these two per-skeleton identity fields:
+//   dwEnrollmentIndex - "the enrollment index of the player, if this skeleton
+//     is associated with an enrolled player"; while unidentified it carries
+//     NUI_IDENTITY_ENROLLMENT_INDEX_CALL_IDENTIFY (nuiIdentity.h, 0xFFFFFFFF).
+//   dwUserIndex - "if this skeleton is bound to a user index, this field will
+//     contain a value between 0 and 3. Otherwise, it will be XUSER_INDEX_NONE",
+//     i.e. it is the signed-in XUSER slot, which is what titles use to tell one
+//     dancer/player apart from another. XUSER_INDEX_NONE is 0xFE (XDK
+//     xinputdefs.h), NOT 0xFF - a title comparing against the real constant
+//     never matched the 0xFF we used to publish.
 constexpr uint32_t kNuiInvalidEnrollmentIndex = 0xFFFFFFFFu;
-constexpr uint32_t kNuiInvalidUserIndex = 0x000000FFu;
+constexpr uint32_t kNuiInvalidUserIndex = 0x000000FEu;
+// XUSER_MAX_COUNT (XDK xinputdefs.h) and NUI_IDENTITY_MAX_ENROLLMENT_COUNT
+// (XDK nuiIdentity.h).
+constexpr uint32_t kNuiMaxUserCount = 4;
+constexpr uint32_t kNuiMaxEnrollmentCount = 8;
+// NUI_SKELETON_MAX_TRACKED_COUNT: the sensor can hold at most this many bodies
+// in the NUI_SKELETON_TRACKED (full joints) state. Identical on the Xbox 360
+// XDK and the desktop SDK, so multi-player titles get full skeletons for two
+// dancers and position-only bodies for the rest - exactly as on console.
+constexpr uint32_t kNuiSkeletonMaxTrackedCount = 2;
 constexpr uint32_t kNuiHardwareStatusConnected = 0x00000001;
 constexpr uint32_t kNuiHardwareStatusReady = 0x00000002;
 constexpr uint32_t kNuiHardwareStatusActive = 0x00000008;
+
+// ---------------------------------------------------------------------------
+// Stable per-body player slots
+// ---------------------------------------------------------------------------
+// A title tells one player from another through the two identity fields of
+// NUI_SKELETON_DATA, not through the raw tracking id. The XDK is explicit that
+// the tracking id is NOT an identity: "a given player is not synonymous with a
+// particular tracking ID. After running an identity operation, you might get
+// the same dwEnrollmentIndex and dwUserIndex (that is, the same player) with a
+// different tracking ID", and a player who leaves the view - or merely a camera
+// that moves - comes back under a brand new id.
+//
+// Publishing enrollment 0 / user 0 for one chosen body and "no enrollment, no
+// user" for every other tracked body therefore collapses every player a
+// multi-player title asks about onto one slot, which is what put three dancers
+// on a single silhouette and a single camera feed.
+//
+// So keep a small registry: every body the sensor reports gets a slot of its
+// own in first-seen order, keeps it while it is reported, and keeps it for a
+// short grace period afterwards. Within that grace period a body reappearing at
+// roughly the same place inherits its old slot even though the sensor gave it a
+// fresh tracking id - which is precisely the "same player, different tracking
+// ID" continuity the identity system is documented to provide, and what stops a
+// player who blinked out from being renumbered mid-song.
+constexpr uint32_t kNuiPlayerSlotCount = kNuiSkeletonCount;
+// The sensor's skeleton rate, used to turn the grace cvar into a frame count.
+constexpr float kNuiSkeletonFramesPerSecond = 30.0f;
+// How far a reappearing body may have moved and still be taken for the body
+// that just vanished from that slot. Kept well under the spacing of dancers
+// standing side by side so two players are never merged.
+constexpr float kNuiPlayerSlotReclaimMeters = 0.75f;
+
+struct NuiPlayerSlot {
+  uint32_t tracking_id = kNuiInvalidTrackingId;
+  uint32_t missing_frames = 0;
+  float x = 0.0f;
+  float y = 0.0f;
+  float z = 0.0f;
+};
+
+struct NuiPlayerSlotObservation {
+  uint32_t tracking_id;
+  float x;
+  float y;
+  float z;
+};
+
+std::mutex g_nui_player_slots_mutex;
+std::array<NuiPlayerSlot, kNuiPlayerSlotCount> g_nui_player_slots{};
+
+void ResetNuiPlayerSlots() {
+  std::lock_guard<std::mutex> lock(g_nui_player_slots_mutex);
+  g_nui_player_slots = {};
+}
+
+// Age the registry against the bodies present in this skeleton frame, then give
+// a slot to every body that does not hold one. Runs once per frame on the
+// skeleton poller thread; deliberately touches nothing outside this table so it
+// is safe to call from there.
+void UpdateNuiPlayerSlots(const NuiPlayerSlotObservation* bodies,
+                          uint32_t body_count) {
+  const uint32_t grace_frames = static_cast<uint32_t>(std::max(
+      0.0f, static_cast<float>(cvars::xam_nui_player_slot_grace_seconds) *
+                kNuiSkeletonFramesPerSecond));
+
+  std::lock_guard<std::mutex> lock(g_nui_player_slots_mutex);
+
+  for (uint32_t slot_index = 0; slot_index < kNuiPlayerSlotCount;
+       ++slot_index) {
+    auto& slot = g_nui_player_slots[slot_index];
+    if (slot.tracking_id == kNuiInvalidTrackingId) {
+      continue;
+    }
+    bool present = false;
+    for (uint32_t i = 0; i < body_count && !present; ++i) {
+      present = bodies[i].tracking_id == slot.tracking_id;
+    }
+    if (present) {
+      slot.missing_frames = 0;
+    } else if (++slot.missing_frames > grace_frames) {
+      XELOGI(
+          "NUI player slot {} released: tracking id {} gone for {:.1f} s "
+          "(grace {:.1f} s)",
+          slot_index, slot.tracking_id,
+          slot.missing_frames / kNuiSkeletonFramesPerSecond,
+          static_cast<float>(cvars::xam_nui_player_slot_grace_seconds));
+      slot = {};
+    }
+  }
+
+  for (uint32_t i = 0; i < body_count; ++i) {
+    const auto& body = bodies[i];
+    if (body.tracking_id == kNuiInvalidTrackingId) {
+      continue;
+    }
+    NuiPlayerSlot* target = nullptr;
+    uint32_t target_index = kNuiPlayerSlotCount;
+    for (uint32_t i2 = 0; i2 < kNuiPlayerSlotCount; ++i2) {
+      if (g_nui_player_slots[i2].tracking_id == body.tracking_id) {
+        target = &g_nui_player_slots[i2];
+        target_index = i2;
+        break;
+      }
+    }
+    if (target) {
+      target->missing_frames = 0;
+      target->x = body.x;
+      target->y = body.y;
+      target->z = body.z;
+      continue;  // already holds its slot; nothing to announce
+    }
+
+    // Reclaim the slot of a body that vanished from about this spot: same
+    // person, new tracking id.
+    float best_distance = kNuiPlayerSlotReclaimMeters;
+    uint32_t reclaimed_from = kNuiInvalidTrackingId;
+    float away_for_seconds = 0.0f;
+    for (uint32_t i2 = 0; i2 < kNuiPlayerSlotCount; ++i2) {
+      auto& slot = g_nui_player_slots[i2];
+      if (slot.tracking_id == kNuiInvalidTrackingId || !slot.missing_frames) {
+        continue;
+      }
+      const float dx = slot.x - body.x;
+      const float dy = slot.y - body.y;
+      const float dz = slot.z - body.z;
+      const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+      if (distance < best_distance) {
+        best_distance = distance;
+        target = &slot;
+        target_index = i2;
+        reclaimed_from = slot.tracking_id;
+        away_for_seconds = slot.missing_frames / kNuiSkeletonFramesPerSecond;
+      }
+    }
+    if (target) {
+      XELOGI(
+          "NUI player slot {} reclaimed: tracking id {} -> {} ({:.2f} m away, "
+          "gone for {:.1f} s) - same player, new id",
+          target_index, reclaimed_from, body.tracking_id, best_distance,
+          away_for_seconds);
+    } else {
+      for (uint32_t i2 = 0; i2 < kNuiPlayerSlotCount; ++i2) {
+        if (g_nui_player_slots[i2].tracking_id == kNuiInvalidTrackingId) {
+          target = &g_nui_player_slots[i2];
+          target_index = i2;
+          XELOGI("NUI player slot {} assigned to new tracking id {}",
+                 target_index, body.tracking_id);
+          break;
+        }
+      }
+    }
+    if (!target) {
+      continue;  // more bodies than slots; the extras stay unidentified
+    }
+    target->tracking_id = body.tracking_id;
+    target->missing_frames = 0;
+    target->x = body.x;
+    target->y = body.y;
+    target->z = body.z;
+  }
+}
+
+// The slot a body owns, or kNuiPlayerSlotCount when it holds none.
+uint32_t GetNuiPlayerSlot(uint32_t tracking_id) {
+  if (tracking_id == kNuiInvalidTrackingId) {
+    return kNuiPlayerSlotCount;
+  }
+  std::lock_guard<std::mutex> lock(g_nui_player_slots_mutex);
+  for (uint32_t i = 0; i < kNuiPlayerSlotCount; ++i) {
+    if (g_nui_player_slots[i].tracking_id == tracking_id) {
+      return i;
+    }
+  }
+  return kNuiPlayerSlotCount;
+}
+
+// The tracking id holding a slot, or 0. Lets the per-player XAM exports answer
+// about the player they were asked about instead of a single global body.
+uint32_t GetNuiTrackingIdForPlayerSlot(uint32_t slot) {
+  if (slot >= kNuiPlayerSlotCount) {
+    return kNuiInvalidTrackingId;
+  }
+  std::lock_guard<std::mutex> lock(g_nui_player_slots_mutex);
+  return g_nui_player_slots[slot].tracking_id;
+}
+
+// The enrollment index published for a body: the slot it holds, except that the
+// body the title is bound to always reads as enrollment 0 - the value the
+// working single-player path has always reported - even when somebody else
+// happened to be seen first and took slot 0. Swapping the two slots keeps the
+// numbering a bijection, so the players stay distinct.
+uint32_t GetNuiEnrollmentIndexForTrackingId(uint32_t tracking_id,
+                                            uint32_t bound_tracking_id) {
+  uint32_t slot = GetNuiPlayerSlot(tracking_id);
+  if (slot >= kNuiPlayerSlotCount) {
+    return kNuiInvalidEnrollmentIndex;
+  }
+  const uint32_t bound_slot = GetNuiPlayerSlot(bound_tracking_id);
+  if (bound_slot < kNuiPlayerSlotCount) {
+    if (slot == bound_slot) {
+      slot = 0;
+    } else if (slot == 0) {
+      slot = bound_slot;
+    }
+  }
+  static_assert(kNuiPlayerSlotCount <= kNuiMaxEnrollmentCount,
+                "every player slot must be a valid NUI enrollment index");
+  return slot;
+}
 
 void NotifyGpuMemoryWritten(uint32_t guest_address, uint32_t length) {
   if (!guest_address || !length || !kernel_state()) {
@@ -502,6 +730,7 @@ class KinectV1SkeletonRuntime {
     StopSkeletonPoller();
     StopColorPoller();
     StopDc3DispatchThread();
+    StopJd4DispatchThread();
     StopTiltDispatchThread();
     EnsureKinectComInitializedForCurrentThread();
     std::lock_guard<std::mutex> lock(mutex_);
@@ -539,10 +768,11 @@ class KinectV1SkeletonRuntime {
     selected_host_player_index_.store(0, std::memory_order_relaxed);
     ResetDepthPlayerIndexRemap();
     skeleton_tracking_enabled_ = false;
-    skeleton_tracking_flags_ = kNuiSkeletonTrackingAutomatic;
-    last_driven_tracked_ids_[0] = 0;
-    last_driven_tracked_ids_[1] = 0;
-    guest_set_tracked_skeletons_.store(false, std::memory_order_relaxed);
+    skeleton_tracking_flags_.store(kNuiSkeletonTrackingAutomatic,
+                                   std::memory_order_relaxed);
+    sticky_tracked_ids_[0].store(0, std::memory_order_relaxed);
+    sticky_tracked_ids_[1].store(0, std::memory_order_relaxed);
+    ResetNuiPlayerSlots();
     latest_depth_valid_.store(false, std::memory_order_relaxed);
     pending_depth_timestamp_.store(0, std::memory_order_relaxed);
     pending_depth_frame_number_.store(0, std::memory_order_relaxed);
@@ -735,9 +965,16 @@ class KinectV1SkeletonRuntime {
     if (!EnsureStarted()) {
       return E_FAIL;
     }
-    // The title is driving its own skeleton selection; stop the host
-    // segmentation driver from fighting it.
-    guest_set_tracked_skeletons_.store(true, std::memory_order_relaxed);
+    // The title is driving its own skeleton selection: adopt its choice as the
+    // sticky pair so the per-frame driver agrees with it instead of fighting
+    // it. It must NOT stop the driver - the SDK needs the selection re-asserted
+    // every frame in TITLE_SETS mode, and a title that asserts once (or asserts
+    // a body that later walks out of frame) would otherwise lose full-skeletal
+    // tracking permanently. Once one of these ids stops being reported the
+    // driver refills that slot with a live body, which is exactly what passing
+    // a zero to NuiSkeletonSetTrackedSkeletons asks the SDK to do anyway.
+    sticky_tracked_ids_[0].store(first_tracking_id, std::memory_order_relaxed);
+    sticky_tracked_ids_[1].store(second_tracking_id, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(mutex_);
     return SetTrackedSkeletons(first_tracking_id, second_tracking_id);
   }
@@ -745,10 +982,37 @@ class KinectV1SkeletonRuntime {
   // Record a JD4 _NUICAM opcode 0x05 frame-buffer registration. Only the type-4
   // 640x480x16bpp depth+player buffers (the silhouette, size >= 0x96000) are
   // captured; deduplicated and capped. The depth pump fills these each frame.
-  void RegisterJd4CameraBuffer(uint32_t type, uint32_t phys_addr,
-                               uint32_t size) {
+  void RegisterJd4CameraBuffer(uint32_t type, uint32_t phys_addr, uint32_t size,
+                               uint32_t callback, uint32_t request_object) {
     constexpr uint32_t kSilhouetteBytes = 640u * 480u * sizeof(uint16_t);
-    if (!phys_addr || size < kSilhouetteBytes) {
+    // The registration also carries the stream's frame-delivery CALLBACK
+    // (req[5]) - the push model's "frame ready" notification. Keep the first
+    // plausible one per stream type; the dispatch below calls it exactly as the
+    // hardware camera driver would.
+    if (callback) {
+      auto& slot = (type == 4u)   ? jd4_depth_callback_
+                   : (type == 2u) ? jd4_color_callback_
+                                  : jd4_depth_callback_;
+      if (type == 4u || type == 2u) {
+        uint32_t expected = 0;
+        if (slot.compare_exchange_strong(expected, callback,
+                                         std::memory_order_release,
+                                         std::memory_order_relaxed)) {
+          XELOGI("JD4 camera {} frame callback registered: {:08X}",
+                 type == 4u ? "depth" : "color", callback);
+        }
+      }
+    }
+    // Per-type minimum. This used to be a single `size < 0x96000` test, which
+    // SILENTLY DROPPED every one of JD4's type-2 buffers: it registers them at
+    // 0x4B000 (640x480x8bpp), not the 0x96000 DC3 uses. Proven from the log -
+    // "JD4 camera color frame callback registered" appears, but not a single
+    // "color buffer #N registered" line - so the colour stream was never
+    // captured, never filled and never delivered.
+    constexpr uint32_t kColorPlaneBytes = 640u * 480u;
+    const uint32_t minimum_bytes =
+        (type == 2u) ? kColorPlaneBytes : kSilhouetteBytes;
+    if (!phys_addr || size < minimum_bytes) {
       return;
     }
     // type 4 = NUI_IMAGE_TYPE_DEPTH_AND_PLAYER_INDEX_IN_COLOR_SPACE (the mask);
@@ -757,14 +1021,20 @@ class KinectV1SkeletonRuntime {
     // (type-2) and a depth (type-4) buffer, so both must be filled or the
     // silhouette has the mask but no colour -> renders empty.
     std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers>* buffers = nullptr;
+    std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers>* objects = nullptr;
+    std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers>* sizes = nullptr;
     std::atomic<uint32_t>* count_ref = nullptr;
     const char* label = nullptr;
     if (type == 4u) {
       buffers = &jd4_depth_buffers_;
+      objects = &jd4_depth_objects_;
+      sizes = &jd4_depth_sizes_;
       count_ref = &jd4_depth_buffer_count_;
       label = "depth";
     } else if (type == 2u) {
       buffers = &jd4_color_buffers_;
+      objects = &jd4_color_objects_;
+      sizes = &jd4_color_sizes_;
       count_ref = &jd4_color_buffer_count_;
       label = "color";
     } else {
@@ -780,9 +1050,12 @@ class KinectV1SkeletonRuntime {
       return;
     }
     (*buffers)[count].store(phys_addr, std::memory_order_relaxed);
+    (*objects)[count].store(request_object, std::memory_order_relaxed);
+    (*sizes)[count].store(size, std::memory_order_relaxed);
     count_ref->store(count + 1, std::memory_order_release);
-    XELOGI("JD4 camera {} buffer #{} registered: phys={:08X} size={:X}", label,
-           count + 1, phys_addr, size);
+    XELOGI(
+        "JD4 camera {} buffer #{} registered: phys={:08X} size={:X} obj={:08X}",
+        label, count + 1, phys_addr, size, request_object);
   }
 
   bool HasDepthFrame() const {
@@ -1266,83 +1539,113 @@ class KinectV1SkeletonRuntime {
     return hr;
   }
 
-  // Mirror the Kinect SDK "Segmentation" sample: every skeleton frame, pick the
-  // closest detected bodies (NUI detects bodies as position-only automatically;
-  // including those here) and ask the SDK to fully track them. Full skeletal
-  // tracking is what makes the depth+player stream carry the per-pixel player
-  // index used by titles to cut out the body silhouette. Without this the SDK
-  // leaves bodies position-only, player_pixels stays 0, and titles paint the
-  // whole room instead of the dancer. Runs on the skeleton poller thread.
+  // Keep the SDK's full-skeletal tracking pinned to the same bodies frame after
+  // frame. This is the Kinect SDK's own reference implementation for
+  // TITLE_SETS_TRACKED_SKELETONS - KinectExplorer's
+  // NuiSkeletonStream::ChooseStickySkeletons / FindStickyIDs /
+  // AssignNewStickyIDs, re-asserted unconditionally from UpdateTrackedSkeletons
+  // at the end of every frame handler:
+  //   1. each slot keeps its stored body for as long as the sensor still
+  //      reports it,
+  //   2. a slot whose body vanished is refilled with another detected body,
+  //   3. the pair is pushed to the SDK EVERY frame.
+  // Step 3 is not optional: in TITLE_SETS mode the SDK only keeps solving the
+  // bodies it is continuously told about.
+  //
+  // A slot with no live body is deliberately left at 0, which the XDK documents
+  // as "directs the skeleton tracking system to search for new skeletons and
+  // track a detected skeleton" - that zero IS the re-acquisition request. The
+  // previous implementation did the opposite: on a detection gap it re-asserted
+  // the last (by then dead) tracking id forever. The sensor re-detects a player
+  // who stepped out, was occluded, or was interrupted by camera motion under a
+  // BRAND NEW tracking id (XDK NUI_SKELETON_DATA: "if the camera is moved, a new
+  // tracking ID is assigned... just as if the players left the field of view and
+  // returned"), and nothing ever asked the SDK to track that new id - so the
+  // player stayed position-only, with no joints, for the rest of the session.
+  // That is the "the game loses me and never gets me back" failure.
+  //
+  // Runs on the skeleton poller thread.
   void DriveTrackedSkeletons(const NuiSkeletonFrame& frame) {
-    if (!cvars::xam_nui_drive_tracked_skeletons ||
-        guest_set_tracked_skeletons_.load(std::memory_order_relaxed)) {
+    // Drive whenever the sensor is actually in TITLE_SETS mode, no matter who
+    // put it there. A title that sets the flag itself still needs the per-frame
+    // assertion and nothing else in the process supplies it.
+    if (!(skeleton_tracking_flags_.load(std::memory_order_relaxed) &
+          kNuiSkeletonTrackingFlagTitleSetsTrackedSkeletons)) {
       return;
     }
-    uint32_t closest_ids[2] = {0, 0};
-    float closest_dist_sq[2] = {std::numeric_limits<float>::max(),
-                                std::numeric_limits<float>::max()};
-    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-      const auto& skeleton = frame.skeleton_data[i];
-      if (skeleton.tracking_state == kNuiSkeletonNotTracked ||
-          !skeleton.tracking_id) {
-        continue;
+
+    auto body_is_present = [&frame](uint32_t tracking_id) {
+      if (!tracking_id) {
+        return false;
       }
-      const float x = skeleton.position.x;
-      const float y = skeleton.position.y;
-      const float z = skeleton.position.z;
-      if (z <= 0.0f) {
-        continue;
-      }
-      const float dist_sq = x * x + y * y + z * z;
-      if (dist_sq < closest_dist_sq[0]) {
-        closest_dist_sq[1] = closest_dist_sq[0];
-        closest_ids[1] = closest_ids[0];
-        closest_dist_sq[0] = dist_sq;
-        closest_ids[0] = skeleton.tracking_id;
-      } else if (dist_sq < closest_dist_sq[1]) {
-        closest_dist_sq[1] = dist_sq;
-        closest_ids[1] = skeleton.tracking_id;
-      }
-    }
-    // Hysteresis: if the body we are already tracking is still present, keep it
-    // even when another body is momentarily a touch closer, so the id (and the
-    // joint solve) stay stable instead of ping-ponging between bodies.
-    if (last_driven_tracked_ids_[0]) {
       for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-        const auto& s = frame.skeleton_data[i];
-        if (s.tracking_state != kNuiSkeletonNotTracked &&
-            s.tracking_id == last_driven_tracked_ids_[0]) {
-          closest_ids[1] = (closest_ids[0] != last_driven_tracked_ids_[0])
-                               ? closest_ids[0]
-                               : closest_ids[1];
-          closest_ids[0] = last_driven_tracked_ids_[0];
-          break;
+        const auto& skeleton = frame.skeleton_data[i];
+        // Any state but NOT_TRACKED keeps the slot: a body that dips to
+        // position-only for a frame must not lose its slot, or its
+        // full-skeletal solve restarts from scratch on every flicker.
+        if (skeleton.tracking_state != kNuiSkeletonNotTracked &&
+            skeleton.tracking_id == tracking_id) {
+          return true;
         }
       }
+      return false;
+    };
+
+    // 1) FindStickyIDs.
+    uint32_t track_ids[kNuiSkeletonMaxTrackedCount] = {0, 0};
+    for (uint32_t i = 0; i < kNuiSkeletonMaxTrackedCount; ++i) {
+      const uint32_t sticky =
+          sticky_tracked_ids_[i].load(std::memory_order_relaxed);
+      if (body_is_present(sticky)) {
+        track_ids[i] = sticky;
+      }
     }
-    // Momentary detection gap (no body this frame): re-assert the body we last
-    // selected instead of clearing to "track nobody" (0,0), which would abort
-    // the in-progress full-skeletal solve and make the SDK re-acquire the body
-    // with a fresh id every gap (the tracked_count 1<->0 flicker that strips
-    // the joints, starving the face-cam and dance scoring).
-    if (closest_ids[0] == 0) {
-      closest_ids[0] = last_driven_tracked_ids_[0];
-      closest_ids[1] = last_driven_tracked_ids_[1];
+
+    // 2) AssignNewStickyIDs, preferring the closest body when filling a free
+    //    slot. The sample ships "closest" and "sticky" as separate chooser
+    //    modes; sticky decides who KEEPS a slot, closest is the sane rule for
+    //    who fills an empty one (the dancer in front of the sensor, not a
+    //    passer-by at the back of the room).
+    for (uint32_t filled = 0; filled < kNuiSkeletonMaxTrackedCount; ++filled) {
+      if (track_ids[0] && track_ids[1]) {
+        break;
+      }
+      uint32_t candidate_id = 0;
+      float candidate_depth = std::numeric_limits<float>::max();
+      for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+        const auto& skeleton = frame.skeleton_data[i];
+        if (skeleton.tracking_state == kNuiSkeletonNotTracked ||
+            !skeleton.tracking_id) {
+          continue;
+        }
+        if (skeleton.tracking_id == track_ids[0] ||
+            skeleton.tracking_id == track_ids[1]) {
+          continue;
+        }
+        const float depth = skeleton.position.z;
+        if (depth <= 0.0f || depth >= candidate_depth) {
+          continue;
+        }
+        candidate_depth = depth;
+        candidate_id = skeleton.tracking_id;
+      }
+      if (!candidate_id) {
+        break;
+      }
+      if (!track_ids[0]) {
+        track_ids[0] = candidate_id;
+      } else {
+        track_ids[1] = candidate_id;
+      }
     }
-    if (closest_ids[0] == 0) {
-      return;  // no body has been selected yet
-    }
-    const bool changed = closest_ids[0] != last_driven_tracked_ids_[0] ||
-                         closest_ids[1] != last_driven_tracked_ids_[1];
-    last_driven_tracked_ids_[0] = closest_ids[0];
-    last_driven_tracked_ids_[1] = closest_ids[1];
-    // Re-issue EVERY frame, exactly like the Kinect SDK "Segmentation" sample.
-    // In TITLE_SETS mode the SDK keeps full-skeletal tracking alive only while
-    // the title keeps asserting which body to track; asserting only on change
-    // lets the SDK drop the body between calls (which is why tracked_count kept
-    // flickering 1<->0 with a fresh id each time). Stay quiet in the log unless
-    // the selection actually changed.
-    SetTrackedSkeletons(closest_ids[0], closest_ids[1], !changed);
+
+    const bool changed =
+        track_ids[0] != sticky_tracked_ids_[0].load(std::memory_order_relaxed) ||
+        track_ids[1] != sticky_tracked_ids_[1].load(std::memory_order_relaxed);
+    sticky_tracked_ids_[0].store(track_ids[0], std::memory_order_relaxed);
+    sticky_tracked_ids_[1].store(track_ids[1], std::memory_order_relaxed);
+    // 3) Re-assert every frame; stay quiet in the log unless the pair changed.
+    SetTrackedSkeletons(track_ids[0], track_ids[1], !changed);
   }
 
   void OpenDepthStream() {
@@ -1420,17 +1723,22 @@ class KinectV1SkeletonRuntime {
   void PublishDepthPlayerIndexRemap(const NuiSkeletonFrame& frame,
                                     uint32_t bound_tracking_id) {
     std::array<uint32_t, kNuiImagePlayerIndexMask + 1> remap{};
+    // Counts only FULLY TRACKED bodies, which is what decides the solo
+    // fallback below. Position-only bodies are mapped too (see the third pass)
+    // but must not switch that fallback off: a spurious position-only blob in
+    // the room would otherwise change the behaviour of a genuine solo session,
+    // which is the path DC3's working silhouette depends on.
     uint32_t tracked_count = 0;
     uint32_t single_guest_player_index = 0;
-    uint32_t next_guest_player_index = 2;
-    // Xbox samples use SkeletonData slot + 1 as the segmentation index.
-    // ConvertSkeletonFrameToGuest publishes the bound body in guest slot 0, so
-    // remap host depth bits into that same guest skeleton slot space.
-    auto map_skeleton = [&](const NuiSkeletonData& skeleton,
-                            uint32_t host_player_index,
-                            uint32_t guest_player_index) {
-      if (skeleton.tracking_state != kNuiSkeletonTracked ||
-          !guest_player_index ||
+    uint32_t next_guest_player_index = 1;
+    // The XDK defines the segmentation index as "the index of this player's
+    // skeleton in the corresponding frame's NUI_SKELETON_FRAME data" (+1, since
+    // 0 means no player there). We repack the frame's bodies into guest slots in
+    // ConvertSkeletonFrameToGuest, so the depth bits have to be repacked in
+    // EXACTLY the same order or a title cuts out the wrong dancer.
+    auto map_skeleton = [&](uint32_t host_player_index,
+                            uint32_t guest_player_index, uint32_t state) {
+      if (!guest_player_index ||
           guest_player_index > kNuiImagePlayerIndexMask) {
         return false;
       }
@@ -1438,47 +1746,71 @@ class KinectV1SkeletonRuntime {
         return false;
       }
       remap[host_player_index] = guest_player_index;
-      if (!single_guest_player_index) {
-        single_guest_player_index = guest_player_index;
+      if (state == kNuiSkeletonTracked) {
+        if (!single_guest_player_index) {
+          single_guest_player_index = guest_player_index;
+        }
+        ++tracked_count;
       }
-      ++tracked_count;
       return true;
     };
 
-    if (bound_tracking_id != kNuiInvalidTrackingId) {
+    // Same three passes, in the same order, as ConvertSkeletonFrameToGuest:
+    // the bound body first, then the remaining fully tracked bodies, then the
+    // position-only ones.
+    //
+    // That third pass is the one that used to be missing. The sensor solves
+    // full joints for at most NUI_SKELETON_MAX_TRACKED_COUNT = 2 bodies, so in
+    // a four-player game the third and fourth dancers arrive position-only -
+    // but the segmentation still labels THEIR pixels too, which is how a title
+    // draws them and scores them off the silhouette alone. Leaving them out of
+    // the remap let their raw host index fall through unchanged, so it could
+    // collide with the guest index already handed to a tracked body and two
+    // different dancers ended up sharing one silhouette.
+    auto map_pass = [&](bool want_bound, uint32_t want_state) {
       for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+        if (next_guest_player_index > kNuiImagePlayerIndexMask) {
+          return;
+        }
         const auto& skeleton = frame.skeleton_data[i];
-        if (skeleton.tracking_id == bound_tracking_id &&
-            map_skeleton(skeleton, i + 1, 1)) {
-          break;
+        if (skeleton.tracking_state != want_state) {
+          continue;
+        }
+        const bool is_bound = bound_tracking_id != kNuiInvalidTrackingId &&
+                              skeleton.tracking_id == bound_tracking_id;
+        if (is_bound != want_bound) {
+          continue;
+        }
+        if (map_skeleton(i + 1, next_guest_player_index, want_state)) {
+          ++next_guest_player_index;
+        }
+        if (want_bound) {
+          return;  // there is only ever one bound body
         }
       }
+    };
+
+    map_pass(true, kNuiSkeletonTracked);
+    map_pass(false, kNuiSkeletonTracked);
+    // Only give position-only bodies an index of their own once the sensor is
+    // SATURATED - that is the only situation where a real extra dancer has no
+    // choice but to arrive position-only, because full joints are capped at
+    // NUI_SKELETON_MAX_TRACKED_COUNT.
+    //
+    // Below that cap a position-only body is almost always noise: a second
+    // detection of the same person, a reflection, furniture, someone walking
+    // past. Handing it its own index splits pixels off the player's silhouette
+    // into an index the title does not draw, which visibly broke Just Dance's
+    // silhouette (a solo session logs tracked_count=1 position_only=1 all the
+    // time). Under the cap we keep the long-proven behaviour: those pixels fall
+    // through to the solo collapse below and stay with the player.
+    // Shares the multiplayer switch, so one cvar turns off every multi-player
+    // change at once if any of them misbehaves.
+    if (cvars::xam_nui_multiplayer_identity &&
+        tracked_count >= kNuiSkeletonMaxTrackedCount) {
+      map_pass(false, kNuiSkeletonPositionOnly);
     }
 
-    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-      const auto& skeleton = frame.skeleton_data[i];
-      if (skeleton.tracking_state != kNuiSkeletonTracked) {
-        continue;
-      }
-      if (bound_tracking_id != kNuiInvalidTrackingId &&
-          skeleton.tracking_id == bound_tracking_id) {
-        continue;
-      }
-      while (next_guest_player_index <= kNuiImagePlayerIndexMask) {
-        bool used = false;
-        for (uint32_t mapped : remap) {
-          used = used || mapped == next_guest_player_index;
-        }
-        if (!used) {
-          break;
-        }
-        ++next_guest_player_index;
-      }
-      if (!map_skeleton(skeleton, i + 1, next_guest_player_index)) {
-        continue;
-      }
-      ++next_guest_player_index;
-    }
     for (uint32_t i = 0; i < remap.size(); ++i) {
       depth_player_index_remap_[i].store(remap[i], std::memory_order_relaxed);
     }
@@ -2437,6 +2769,198 @@ class KinectV1SkeletonRuntime {
     dc3_dispatch_cond_.notify_all();
   }
 
+  // === JD4 push-camera frame delivery ======================================
+  // Just Dance 4 drives the camera purely with the PUSH model: nuiGfxInit
+  // registers its own 640x480 buffers through _NUICAM opcode 0x05 and then
+  // never touches the camera again - it never calls the pull path (0x1004 /
+  // 0x1402) that Xenia emulates for the other Just Dance titles. On hardware
+  // the camera driver delivers each frame by CALLING the stream callback the
+  // title handed over in that same registration (req[5]); JD4's is 0x8267F968
+  // in the TU2 image, which is the same XStudio-lib shape as DC3's:
+  //   r3 = stream request object, whose +0x10 is the frame descriptor
+  //   r4 = status (negative = error)
+  //   r5 = frame size (0x96000 = 640x480x16bpp depth+player accepted as-is)
+  // and it fills the descriptor, links it into the global NUI context
+  // (0x82D2C790 + 0xA0) and issues XamXStudioRequest(0x1004) itself. Filling
+  // the registered buffers without ever calling this was why JD4 got no camera
+  // at all: no camera image, so no player card, so its scripts never register a
+  // dancer. Mirror the DC3 dispatch exactly - a guest-context thread woken per
+  // depth frame - using the callbacks captured at registration.
+  // Deliver one frame of a JD4 camera stream: call the stream's registered
+  // callback with r3 = the title's own request object for the buffer this frame
+  // went into, r4 = 0 (success) and r5 = that stream's registered frame size.
+  void DispatchJd4Stream(XThread* thread,
+                         const std::atomic<uint32_t>& callback_ref,
+                         const std::atomic<uint32_t>* objects,
+                         const std::atomic<uint32_t>* sizes,
+                         const std::atomic<uint32_t>* buffers,
+                         const std::atomic<uint32_t>& count_ref,
+                         uint32_t frame_index, const char* label) {
+    const uint32_t callback = callback_ref.load(std::memory_order_acquire);
+    const uint32_t count = count_ref.load(std::memory_order_acquire);
+    if (!callback || !count) {
+      return;
+    }
+    const uint32_t index = frame_index % count;
+    const uint32_t object = objects[index].load(std::memory_order_relaxed);
+    const uint32_t size = sizes[index].load(std::memory_order_relaxed);
+    if (!object || !size) {
+      return;
+    }
+    auto* memory = kernel_state()->memory();
+    // The callback's very first act is `lwz r30,0x10(r3)` followed by stores
+    // THROUGH r30, so r3 must be an object whose +0x10 is a real frame
+    // descriptor pointer. Delivering with the wrong r3 makes the title write to
+    // whatever that field happens to hold - passing the registration's req[4]
+    // gave desc=00000001 and the title stored through address 1, which is what
+    // froze it. Never enter the callback unless the descriptor resolves to
+    // mapped guest memory; if it doesn't, dump the stream object once so the
+    // right field can be identified, and skip the delivery entirely.
+    uint32_t desc = 0;
+    if (const auto* p =
+            memory->TranslateVirtual<const uint8_t*>(object + 0x10u)) {
+      desc = xe::load_and_swap<uint32_t>(p);
+    }
+    // Cross-check, not assumption: the descriptor this request points at must
+    // carry the very buffer this stream registered, at +0x64 (the field the
+    // working DC3 delivery uses). If that doesn't hold, we have the wrong r3
+    // and must not enter the callback.
+    uint32_t desc_buffer = 0;
+    if (desc >= 0x10000u) {
+      if (const auto* p =
+              memory->TranslateVirtual<const uint8_t*>(desc + 0x64u)) {
+        desc_buffer = xe::load_and_swap<uint32_t>(p);
+      }
+    }
+    const uint32_t buffer = buffers[index].load(std::memory_order_relaxed);
+    const bool desc_valid = desc >= 0x10000u && memory->LookupHeap(desc) &&
+                            memory->TranslateVirtual<const uint8_t*>(desc) &&
+                            desc_buffer == buffer && buffer != 0;
+    if (!desc_valid) {
+      static std::atomic<uint32_t> rejected{0};
+      if (rejected.fetch_add(1, std::memory_order_relaxed) < 2) {
+        std::string words;
+        for (uint32_t i = 0; i < 32; ++i) {
+          uint32_t value = 0;
+          if (const auto* p = memory->TranslateVirtual<const uint8_t*>(
+                  object + i * sizeof(uint32_t))) {
+            value = xe::load_and_swap<uint32_t>(p);
+          }
+          words += fmt::format("{:08X} ", value);
+        }
+        XELOGW(
+            "JD4 camera dispatch {}: request={:08X} descriptor={:08X} "
+            "desc+0x64={:08X} expected buffer={:08X} - mismatch, NOT "
+            "delivering. request[0..31]= {}",
+            label, object, desc, desc_buffer, buffer, words);
+      }
+      return;
+    }
+    static std::atomic<uint32_t> dumped{0};
+    if (dumped.fetch_add(1, std::memory_order_relaxed) < 4) {
+      XELOGI(
+          "JD4 camera dispatch {}: callback={:08X} request={:08X} desc={:08X} "
+          "desc+0x64={:08X} size={:X} buffer#{}",
+          label, callback, object, desc, desc_buffer, size, index);
+    }
+    uint64_t args[] = {static_cast<uint64_t>(object), 0ull,
+                       static_cast<uint64_t>(size)};
+    kernel_state()->processor()->Execute(thread->thread_state(), callback, args,
+                                         3);
+  }
+
+  void EnsureJd4DispatchThread() {
+    if (jd4_dispatch_thread_) {
+      return;
+    }
+    jd4_dispatch_running_.store(true, std::memory_order_release);
+    jd4_dispatch_thread_ = object_ref<XHostThread>(new XHostThread(
+        kernel_state(), 128 * 1024, 0,
+        [this]() {
+          auto* thread = XThread::GetCurrentThread();
+          while (jd4_dispatch_running_.load(std::memory_order_acquire)) {
+            {
+              std::unique_lock<std::mutex> lk(jd4_dispatch_mutex_);
+              jd4_dispatch_cond_.wait(lk, [this] {
+                return jd4_frame_pending_.load(std::memory_order_relaxed) ||
+                       !jd4_dispatch_running_.load(std::memory_order_acquire);
+              });
+              if (!jd4_dispatch_running_.load(std::memory_order_acquire)) {
+                break;
+              }
+              jd4_frame_pending_.store(0, std::memory_order_relaxed);
+            }
+            // Deliver into the title's OWN stream objects, rotating through the
+            // registered (buffer, object) pairs the way a triple-buffered
+            // driver would, and reporting exactly the size that stream was
+            // registered with (the callbacks validate it: the depth one against
+            // the constant 0x96000, the colour one against a runtime global).
+            const uint32_t frame_index =
+                jd4_dispatch_index_.fetch_add(1, std::memory_order_relaxed);
+            DispatchJd4Stream(thread, jd4_depth_callback_,
+                              jd4_depth_objects_.data(),
+                              jd4_depth_sizes_.data(),
+                              jd4_depth_buffers_.data(),
+                              jd4_depth_buffer_count_, frame_index, "depth");
+            DispatchJd4Stream(thread, jd4_color_callback_,
+                              jd4_color_objects_.data(),
+                              jd4_color_sizes_.data(),
+                              jd4_color_buffers_.data(),
+                              jd4_color_buffer_count_, frame_index, "color");
+          }
+          return 0;
+        },
+        kernel_state()->GetSystemProcess()));
+    jd4_dispatch_thread_->set_name("JD4 NUI Camera Dispatch");
+    jd4_dispatch_thread_->Create();
+  }
+
+  void SignalJd4CameraFrame(xe::Memory* memory) {
+    auto* state = kernel_state();
+    if (!state || !memory || !cvars::xam_nui_jd4_camera_dispatch ||
+        state->title_id() != 0x555308B5u) {
+      return;
+    }
+    const uint32_t depth_cb =
+        jd4_depth_callback_.load(std::memory_order_acquire);
+    if (!depth_cb || !jd4_depth_buffer_count_.load(std::memory_order_acquire)) {
+      return;  // JD4 hasn't registered its push stream yet
+    }
+    // Only ever enter a guest function that really looks like one: the captured
+    // callback must start with the standard `mflr r12` prologue.
+    static std::atomic<uint32_t> verified{0};
+    if (verified.load(std::memory_order_relaxed) != depth_cb) {
+      const auto* code = memory->TranslateVirtual<const uint8_t*>(depth_cb);
+      if (!code || xe::load_and_swap<uint32_t>(code) != 0x7D8802A6u) {
+        static std::atomic_bool warned{false};
+        bool expected = false;
+        if (warned.compare_exchange_strong(expected, true,
+                                           std::memory_order_relaxed)) {
+          XELOGW(
+              "JD4 camera dispatch: callback {:08X} is not a function entry; "
+              "not dispatching",
+              depth_cb);
+        }
+        return;
+      }
+      verified.store(depth_cb, std::memory_order_relaxed);
+    }
+    EnsureJd4DispatchThread();
+    {
+      std::lock_guard<std::mutex> lk(jd4_dispatch_mutex_);
+      jd4_frame_pending_.store(1, std::memory_order_relaxed);
+    }
+    jd4_dispatch_cond_.notify_one();
+  }
+
+  void StopJd4DispatchThread() {
+    if (!jd4_dispatch_thread_) {
+      return;
+    }
+    jd4_dispatch_running_.store(false, std::memory_order_release);
+    jd4_dispatch_cond_.notify_all();
+  }
+
   void PublishDepthToGuest() {
     if (!latest_depth_valid_.load(std::memory_order_relaxed) ||
         !kernel_state()) {
@@ -2589,8 +3113,16 @@ class KinectV1SkeletonRuntime {
       std::memset(depth_only_stride_row, 0,
                   stride_width * sizeof(uint16_t));
       const bool segment = cvars::xam_nui_silhouette_segment;
+      const bool test_pattern = cvars::xam_nui_depth_test_pattern;
       for (uint32_t x = 0; x < kNuiDepthWidth; ++x) {
-        const uint16_t raw = latest_depth_[y * kNuiDepthWidth + x];
+        uint16_t raw = latest_depth_[y * kNuiDepthWidth + x];
+        if (test_pattern) {
+          // A ramp near to far across the frame, every pixel tagged player 1,
+          // so a title reading this buffer cannot render anything but an
+          // obvious gradient covering the whole silhouette area.
+          const uint32_t depth_mm = 800u + (x * 3000u) / kNuiDepthWidth;
+          raw = static_cast<uint16_t>((depth_mm << 3) | 1u);
+        }
         const uint16_t depth_only = raw & ~uint16_t(0x7);
         // The depth+player (type 0) buffer doubles as the player-mask source for
         // the silhouette. When segmenting, drop background pixels so the mask is
@@ -2842,6 +3374,9 @@ class KinectV1SkeletonRuntime {
     // Same for DC3's push camera dispatcher (opt-in cvar + title-gated +
     // self-guarded; no-op for every other title or until DC3's dispatcher is up).
     SignalDc3CameraDepthEvent(memory);
+    // And JD4's, which uses the same XStudio push delivery but with callbacks
+    // captured from its own _NUICAM registration.
+    SignalJd4CameraFrame(memory);
   }
 
   static void CopyColorWithViewArea(const std::vector<uint8_t>& source,
@@ -3070,12 +3605,33 @@ class KinectV1SkeletonRuntime {
         if (!phys) {
           continue;
         }
+        // Fill according to the size the title actually registered. DC3 asks
+        // for 0x96000 = the full UYVY frame; JD4 asks for 0x4B000 = one byte
+        // per pixel, so it gets the luma plane (the Y bytes of the same UYVY
+        // frame, which sit at every odd offset). Writing the 0x96000 UYVY into
+        // a 0x4B000 buffer would run 2x past its end.
+        const uint32_t registered =
+            jd4_color_sizes_[i].load(std::memory_order_relaxed);
+        const uint32_t bytes =
+            (registered && registered < yuv_bytes) ? registered : yuv_bytes;
         auto* heap = memory->LookupHeap(phys);
-        if (!heap || heap != memory->LookupHeap(phys + yuv_bytes - 1)) {
+        if (!heap || heap != memory->LookupHeap(phys + bytes - 1)) {
           continue;
         }
-        if (auto* dst = memory->TranslateVirtual<uint8_t*>(phys)) {
+        auto* dst = memory->TranslateVirtual<uint8_t*>(phys);
+        if (!dst) {
+          continue;
+        }
+        if (bytes >= yuv_bytes) {
           std::memcpy(dst, yuv_dst, yuv_bytes);
+        } else if (bytes >= kNuiColorWidth * kNuiColorHeight) {
+          for (uint32_t y = 0; y < kNuiColorHeight; ++y) {
+            const uint8_t* src_row = yuv_dst + y * kNuiD3DColorYuvPitch;
+            uint8_t* dst_row = dst + y * kNuiColorWidth;
+            for (uint32_t x = 0; x < kNuiColorWidth; ++x) {
+              dst_row[x] = src_row[x * 2 + 1];  // UYVY -> Y
+            }
+          }
         }
       }
     }
@@ -3129,6 +3685,25 @@ class KinectV1SkeletonRuntime {
     // Ask the SDK to fully track (and therefore segment) the closest detected
     // bodies. This is what populates the depth player index / body silhouette.
     DriveTrackedSkeletons(frame);
+
+    // Refresh the stable player-slot registry from every body the sensor can
+    // see, tracked or position-only: the extra dancers a multi-player title
+    // shows are position-only bodies (the sensor solves full joints for at most
+    // NUI_SKELETON_MAX_TRACKED_COUNT = 2), and they need identities too.
+    {
+      std::array<NuiPlayerSlotObservation, kNuiSkeletonCount> bodies{};
+      uint32_t body_count = 0;
+      for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+        const auto& skeleton = frame.skeleton_data[i];
+        if (skeleton.tracking_state == kNuiSkeletonNotTracked ||
+            !skeleton.tracking_id) {
+          continue;
+        }
+        bodies[body_count++] = {skeleton.tracking_id, skeleton.position.x,
+                                skeleton.position.y, skeleton.position.z};
+      }
+      UpdateNuiPlayerSlots(bodies.data(), body_count);
+    }
 
     X_NUI_SKELETON_FRAME guest_frame = {};
     PublishDepthPlayerIndexRemap(frame, best_tracking_id);
@@ -3218,6 +3793,26 @@ class KinectV1SkeletonRuntime {
                                  effective_floor.y * effective_floor.y +
                                  effective_floor.z * effective_floor.z);
       floor_is_real = fl >= 1e-3f;
+      if (floor_is_real) {
+        // The SDK's measured plane is in Hessian-normal form, so its W is the
+        // camera-to-floor distance: the sensor's real height. Learn it, so the
+        // extrapolated plane used when nobody is tracked matches the room
+        // instead of a hand-typed cvar (which was 1.68 m while the measured
+        // shoulder height implied ~1.2 m). Titles use this plane to judge where
+        // the player is standing, so a wrong height misplaces them.
+        const float measured = std::abs(effective_floor.w);
+        if (measured > 0.3f && measured < 4.0f) {
+          const float previous =
+              measured_camera_height_.exchange(measured, std::memory_order_relaxed);
+          if (std::abs(previous - measured) > 0.05f) {
+            XELOGI(
+                "Kinect measured sensor height from the SDK floor plane: "
+                "{:.2f} m (cvar xam_nui_camera_height_meters = {:.2f})",
+                measured,
+                static_cast<float>(cvars::xam_nui_camera_height_meters));
+          }
+        }
+      }
       if (fl < 1e-3f && cvars::xam_nui_extrapolate_floor_plane) {
         // Kinect camera space: +Y up, +Z forward. The floor's up-normal at a
         // signed elevation angle a (a < 0 looks down) is (0, cos a, sin a); the
@@ -3229,8 +3824,15 @@ class KinectV1SkeletonRuntime {
             static_cast<float>(
                 last_elevation_angle_.load(std::memory_order_relaxed)) *
             0.0174532925199f;  // degrees -> radians
-        const float height = std::max(
-            0.1f, static_cast<float>(cvars::xam_nui_camera_height_meters));
+        // Prefer the height actually measured from a real floor plane earlier
+        // in the session; fall back to the cvar only before one has been seen.
+        const float learned =
+            measured_camera_height_.load(std::memory_order_relaxed);
+        const float height =
+            learned > 0.0f
+                ? learned
+                : std::max(0.1f, static_cast<float>(
+                                     cvars::xam_nui_camera_height_meters));
         effective_floor.x = 1e-4f;
         effective_floor.y = std::cos(a);
         effective_floor.z = std::sin(a);
@@ -3378,13 +3980,29 @@ class KinectV1SkeletonRuntime {
       const auto& host_skeleton = host_frame.skeleton_data[host_index];
       auto& guest_skeleton = guest_frame->skeleton_data[guest_index];
       guest_skeleton.tracking_state = host_skeleton.tracking_state;
+      // Always the sensor's own id. A diagnostic that published a magic value
+      // here proved the id propagates, but Just Dance 4 stores tracking ids in
+      // a field it later uses as a small index, so a large synthetic value
+      // corrupted its coach table - the diagnostic was changing the result it
+      // was measuring.
       guest_skeleton.tracking_id = host_skeleton.tracking_id;
-      if (bound) {
-        guest_skeleton.enrollment_index = 0;
-        guest_skeleton.user_index = 0;
+      // Identity. Every body reports the enrollment index of the slot it holds,
+      // so a title can tell the dancers apart and keeps seeing the same player
+      // when the sensor hands that person a new tracking id. A body with no
+      // slot (more bodies than slots) stays CALL_IDENTIFY, the value the XDK
+      // defines for "this skeleton has not been identified yet".
+      //
+      // user_index is resolved on the guest thread in
+      // WriteNuiSkeletonFrameToGuest, where the signed-in profiles can be read
+      // safely - this runs on the sensor poller.
+      guest_skeleton.user_index = kNuiInvalidUserIndex;
+      if (!cvars::xam_nui_multiplayer_identity) {
+        guest_skeleton.enrollment_index =
+            bound ? 0 : kNuiInvalidEnrollmentIndex;
+        guest_skeleton.user_index = bound ? 0 : kNuiInvalidUserIndex;
       } else {
-        guest_skeleton.enrollment_index = kNuiInvalidEnrollmentIndex;
-        guest_skeleton.user_index = kNuiInvalidUserIndex;
+        guest_skeleton.enrollment_index = GetNuiEnrollmentIndexForTrackingId(
+            host_skeleton.tracking_id, bound_tracking_id);
       }
       WriteGuestVector(guest_skeleton.position, host_skeleton.position);
       for (uint32_t j = 0; j < kNuiSkeletonPositionCount; ++j) {
@@ -3677,13 +4295,15 @@ class KinectV1SkeletonRuntime {
   int sensor_count_ = 0;
   bool started_ = false;
   bool skeleton_tracking_enabled_ = false;
-  DWORD skeleton_tracking_flags_ = kNuiSkeletonTrackingAutomatic;
-  // Last body selection pushed to NuiSkeletonSetTrackedSkeletons by the host
-  // segmentation driver. Touched only on the skeleton poller thread.
-  uint32_t last_driven_tracked_ids_[2] = {0, 0};
-  // Set once a title drives skeleton selection itself, so the host segmentation
-  // driver backs off and defers to the title's choice.
-  std::atomic_bool guest_set_tracked_skeletons_ = false;
+  // Read on the skeleton poller thread (DriveTrackedSkeletons) to tell whether
+  // the sensor is in TITLE_SETS mode, written under mutex_ when tracking is
+  // enabled, so it has to be atomic.
+  std::atomic<DWORD> skeleton_tracking_flags_ = kNuiSkeletonTrackingAutomatic;
+  // The "sticky" body per tracked slot (KinectExplorer's m_stickyIDs). Held as
+  // independent atomics: the poller owns them, and a title's own
+  // NuiSkeletonSetTrackedSkeletons seeds them from its thread. A momentary
+  // mismatch between the two slots is self-correcting on the next frame.
+  std::atomic<uint32_t> sticky_tracked_ids_[kNuiSkeletonMaxTrackedCount] = {};
   std::atomic_bool poller_running_ = false;
   std::atomic_bool color_poller_running_ = false;
   std::atomic<uint32_t> latest_skeleton_frame_number_ = 0;
@@ -3740,6 +4360,16 @@ class KinectV1SkeletonRuntime {
   std::vector<uint8_t> dc3_cs640_;  // 640x480 color-space depth for DC3 push bufs
   std::mutex dc3_dispatch_mutex_;
   std::condition_variable dc3_dispatch_cond_;
+  // JD4 push-camera frame delivery: same XStudio mechanism as DC3, but JD4's
+  // callbacks come from its own statically linked nuiapi (captured from the
+  // _NUICAM 0x05 registration) instead of being a known address.
+  object_ref<XHostThread> jd4_dispatch_thread_;
+  std::atomic<bool> jd4_dispatch_running_{false};
+  std::atomic<uint32_t> jd4_frame_pending_{0};
+  std::atomic<uint32_t> jd4_depth_callback_{0};
+  std::atomic<uint32_t> jd4_color_callback_{0};
+  std::mutex jd4_dispatch_mutex_;
+  std::condition_variable jd4_dispatch_cond_;
   // XAM's tilt service reports asynchronous motor completion to the callback
   // registered by the statically linked NUI runtime. Without this notification,
   // its floor search moves to -25 degrees and never issues the return move.
@@ -3758,6 +4388,9 @@ class KinectV1SkeletonRuntime {
   // to synthesize the floor clip plane for titles whose start-up "scan the
   // floor" calibration reads a floor plane the Windows SDK never fills in.
   std::atomic<int32_t> last_elevation_angle_{0};
+  // Sensor height in metres, learned from the SDK's real floor clip plane
+  // (its W component) the first time a body is tracked. 0 = not measured yet.
+  std::atomic<float> measured_camera_height_{0.0f};
   // Set once a title issues a tilt command while xam_nui_lock_elevation is on,
   // so GetElevationAngle reports the commanded (virtual) angle instead of the
   // unmoved motor. Cleared (default) means "report the real mounted angle".
@@ -3785,6 +4418,16 @@ class KinectV1SkeletonRuntime {
   std::atomic<uint32_t> jd4_depth_buffer_count_ = 0;
   std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers> jd4_color_buffers_{};
   std::atomic<uint32_t> jd4_color_buffer_count_ = 0;
+  // The _NUICAM 0x05 registration also hands over the stream REQUEST OBJECT
+  // (req[4], one per buffer, 0x80 bytes apart) and the frame size (req[8]).
+  // That object - not a fabricated one - is what the camera driver passes back
+  // as r3 when it delivers the frame, so the callback links the descriptor into
+  // the state the title itself consumes.
+  std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers> jd4_depth_objects_{};
+  std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers> jd4_depth_sizes_{};
+  std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers> jd4_color_objects_{};
+  std::array<std::atomic<uint32_t>, kJd4MaxCameraBuffers> jd4_color_sizes_{};
+  std::atomic<uint32_t> jd4_dispatch_index_{0};
   mutable std::mutex latest_color_mutex_;
   std::vector<uint8_t> latest_color_;
   std::atomic_bool latest_color_valid_ = false;
@@ -3852,7 +4495,16 @@ bool IsNuiRealReady() {
 // player before a full NUI_SKELETON_FRAME exists lets titles advance into camera
 // and scoring paths with invalid joints.
 bool ShouldSynthesizeNuiPlayer() {
-  return IsNuiFakeConnected();
+  // Never stand in for a sensor that is actually running. The stand-in is a
+  // FIXED standing pose published as fully tracked, with a flat (0,1,0) gravity
+  // and a timestamp from a different clock; it is handed out whenever the real
+  // sensor has no NEW frame for a poll, so with a real Kinect attached a title
+  // polling faster than the sensor's 30 Hz would get that frozen pose
+  // interleaved with the live body and score nonsense. Device presence is a
+  // separate question (IsNuiFakeConnected still answers it), so titles gated on
+  // "a Kinect is attached" are unaffected - only the joint data is forced to
+  // come from the sensor.
+  return IsNuiFakeConnected() && !IsNuiRealReady();
 }
 
 uint32_t GetSyntheticTrackingId() {
@@ -3937,15 +4589,82 @@ bool HasNuiIdentityPlayer(uint32_t tracking_id) {
       tracking_id == kNuiIdentityNoEnrollmentIndex) {
     return true;
   }
-  return tracking_id == best_tracking_id;
+  if (tracking_id == best_tracking_id) {
+    return true;
+  }
+  // Any body the sensor is reporting is a player, not just the primary one.
+  // Answering "no such player" for every other tracked body is what made a
+  // title collapse all of its player slots onto one person.
+  return cvars::xam_nui_multiplayer_identity &&
+         GetNuiPlayerSlot(tracking_id) < kNuiPlayerSlotCount;
 }
 
+// The enrollment index published for a body, matching what
+// ConvertSkeletonFrameToGuest writes into the skeleton frame (including the
+// swap that keeps the primary player on enrollment 0).
 uint32_t GetNuiIdentityEnrollmentIndex(uint32_t tracking_id) {
-  return HasNuiIdentityPlayer(tracking_id) ? 0 : kNuiIdentityNoEnrollmentIndex;
+  if (!HasNuiIdentityPlayer(tracking_id)) {
+    return kNuiIdentityNoEnrollmentIndex;
+  }
+  if (!cvars::xam_nui_multiplayer_identity ||
+      tracking_id == kNuiInvalidTrackingId ||
+      tracking_id == kNuiIdentityNoEnrollmentIndex) {
+    return 0;
+  }
+  const uint32_t enrollment_index =
+      GetNuiEnrollmentIndexForTrackingId(tracking_id, GetNuiBestTrackingId());
+  return enrollment_index != kNuiInvalidEnrollmentIndex
+             ? enrollment_index
+             : kNuiIdentityNoEnrollmentIndex;
+}
+
+// The signed-in profile bound to an enrollment slot, or XUSER_INDEX_NONE when
+// the player is a guest. Mirrors ResolveNuiSkeletonUserIndices so the exports
+// and the skeleton frame never disagree.
+uint32_t GetNuiUserIndexForEnrollmentIndex(uint32_t enrollment_index) {
+  auto* xam = kernel_state() ? kernel_state()->xam_state() : nullptr;
+  if (!xam || enrollment_index >= kNuiMaxUserCount) {
+    return kNuiInvalidUserIndex;
+  }
+  uint32_t signed_in_count = 0;
+  for (uint32_t user_index = 0; user_index < kNuiMaxUserCount; ++user_index) {
+    if (!xam->IsUserSignedIn(user_index)) {
+      continue;
+    }
+    if (signed_in_count++ == enrollment_index) {
+      return user_index;
+    }
+  }
+  return kNuiInvalidUserIndex;
 }
 
 uint32_t GetNuiIdentityUserIndex(uint32_t tracking_id) {
-  return HasNuiIdentityPlayer(tracking_id) ? 0 : 0xFFu;
+  if (!HasNuiIdentityPlayer(tracking_id)) {
+    return kNuiInvalidUserIndex;
+  }
+  if (!cvars::xam_nui_multiplayer_identity) {
+    return 0;
+  }
+  return GetNuiUserIndexForEnrollmentIndex(
+      GetNuiIdentityEnrollmentIndex(tracking_id));
+}
+
+// The enrollment index of the body bound to a signed-in profile, or the
+// no-enrollment sentinel when no tracked body belongs to that profile.
+uint32_t GetNuiEnrollmentIndexForUserIndex(uint32_t user_index) {
+  if (!cvars::xam_nui_multiplayer_identity || user_index >= kNuiMaxUserCount) {
+    return kNuiIdentityNoEnrollmentIndex;
+  }
+  for (uint32_t slot = 0; slot < kNuiPlayerSlotCount; ++slot) {
+    const uint32_t tracking_id = GetNuiTrackingIdForPlayerSlot(slot);
+    if (tracking_id == kNuiInvalidTrackingId) {
+      continue;
+    }
+    if (GetNuiIdentityUserIndex(tracking_id) == user_index) {
+      return GetNuiIdentityEnrollmentIndex(tracking_id);
+    }
+  }
+  return kNuiIdentityNoEnrollmentIndex;
 }
 
 uint32_t GetNuiIdentityEnrollmentFlags(uint32_t tracking_id) {
@@ -4047,13 +4766,17 @@ uint32_t GetNuiMini128GuestAddress() {
   return 0;
 }
 
-void RegisterJd4CameraBuffer(uint32_t type, uint32_t phys_addr, uint32_t size) {
+void RegisterJd4CameraBuffer(uint32_t type, uint32_t phys_addr, uint32_t size,
+                             uint32_t callback, uint32_t request_object) {
 #if XE_PLATFORM_WIN32
-  GetKinectV1SkeletonRuntime().RegisterJd4CameraBuffer(type, phys_addr, size);
+  GetKinectV1SkeletonRuntime().RegisterJd4CameraBuffer(
+      type, phys_addr, size, callback, request_object);
 #else
   (void)type;
   (void)phys_addr;
   (void)size;
+  (void)callback;
+  (void)request_object;
 #endif
 }
 
@@ -4730,8 +5453,21 @@ uint32_t ConfigureNuiTrackedSkeletons(uint32_t tracking_ids_ptr) {
     return 0x80070057u;
   }
 #if XE_PLATFORM_WIN32
-  return static_cast<uint32_t>(
+  const uint32_t result = static_cast<uint32_t>(
       GetKinectV1SkeletonRuntime().ConfigureTrackedSkeletons(ids[0], ids[1]));
+  // Log which tracking IDs the title itself selects (rate-limited): this is
+  // how titles such as Just Dance bind players to Kinect bodies, so it shows
+  // whether the title ever reacts to the skeletons we publish.
+  static std::atomic<uint32_t> set_tracked_count{0};
+  const uint32_t call_n =
+      set_tracked_count.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (call_n <= 8 || (call_n % 100) == 0) {
+    XELOGI(
+        "NUI title NuiSkeletonSetTrackedSkeletons #{}: ids=[{:08X},{:08X}] -> "
+        "{:08X}",
+        call_n, uint32_t(ids[0]), uint32_t(ids[1]), result);
+  }
+  return result;
 #else
   return ShouldSynthesizeNuiPlayer() ? 0u : 0x80004005u;
 #endif
@@ -4866,6 +5602,51 @@ bool BuildSyntheticNuiSkeletonFrame(X_NUI_SKELETON_FRAME* frame) {
   return true;
 }
 
+// Bind each body's enrollment slot to a signed-in profile, as the XDK defines
+// NUI_SKELETON_DATA.dwUserIndex: "if this skeleton is bound to a user index,
+// this field will contain a value between 0 and 3. Otherwise, it will be
+// XUSER_INDEX_NONE." The nth identified body takes the nth signed-in profile,
+// so the primary player keeps the user index the single-player path always
+// reported (normally 0) and additional dancers get their own profile when the
+// user has more than one signed in. Bodies with no profile left stay
+// XUSER_INDEX_NONE, which is the documented value for a guest player; they are
+// still told apart by their distinct enrollment index.
+//
+// Runs on the guest thread that is fetching the frame, because reading the
+// signed-in profiles from the sensor poller thread would not be safe.
+void ResolveNuiSkeletonUserIndices(X_NUI_SKELETON_FRAME* frame) {
+  if (!frame || !cvars::xam_nui_multiplayer_identity) {
+    return;
+  }
+  auto* xam = kernel_state() ? kernel_state()->xam_state() : nullptr;
+  if (!xam) {
+    return;
+  }
+  std::array<uint32_t, kNuiMaxUserCount> signed_in{};
+  uint32_t signed_in_count = 0;
+  for (uint32_t user_index = 0; user_index < kNuiMaxUserCount; ++user_index) {
+    if (xam->IsUserSignedIn(user_index)) {
+      signed_in[signed_in_count++] = user_index;
+    }
+  }
+  for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+    auto& skeleton = frame->skeleton_data[i];
+    if (skeleton.tracking_state == kNuiSkeletonNotTracked) {
+      continue;
+    }
+    // Only bodies the sensor actually reported hold a slot. Anything else -
+    // notably the synthetic stand-in player of the fake backend - keeps the
+    // user index it was built with.
+    if (GetNuiPlayerSlot(skeleton.tracking_id) >= kNuiPlayerSlotCount) {
+      continue;
+    }
+    const uint32_t enrollment_index = skeleton.enrollment_index;
+    skeleton.user_index = enrollment_index < signed_in_count
+                              ? signed_in[enrollment_index]
+                              : kNuiInvalidUserIndex;
+  }
+}
+
 bool WriteNuiSkeletonFrameToGuest(uint32_t frame_ptr, uint32_t wait_ms) {
   if (!frame_ptr || !kernel_state()) {
     return false;
@@ -4900,6 +5681,7 @@ bool WriteNuiSkeletonFrameToGuest(uint32_t frame_ptr, uint32_t wait_ms) {
     return false;
   }
 #endif
+  ResolveNuiSkeletonUserIndices(&frame);
   auto* dst = memory->TranslateVirtual<uint8_t*>(frame_ptr);
   if (!dst) {
     return false;
@@ -5080,8 +5862,31 @@ dword_result_t XamXStudioRequest_entry(dword_t command, lpvoid_t in_out) {
             // instead of an all-zero buffer (which colorized to an empty panel).
             if (kernel_state()->title_id() == 0x555308B5u ||
                 kernel_state()->title_id() == 0x373307D9u) {
+              // r3 for the frame callback is the _NUICAM REQUEST itself, not
+              // req[4]: the callback reads the frame descriptor from
+              // `lwz r30,0x10(r3)`, and offset 0x10 of the request IS req[4].
+              // PROVEN by dumping the memory around req[4] (0x82D2C838): the
+              // request's opcode word sits at 0x82D2C840 (= req[4] + 8), the
+              // word at request+0x10 is req[4] itself, and req[4]+0x64 holds
+              // the registered buffer - the exact descriptor field DC3's
+              // working delivery uses. Passing req[4] as r3 made the title read
+              // [descriptor+0x10] = 1 and store through address 1 -> boot hang.
               RegisterJd4CameraBuffer(uint32_t(req[6]), uint32_t(req[7]),
-                                      uint32_t(req[8]));
+                                      uint32_t(req[8]), uint32_t(req[5]),
+                                      request_words[0]);
+              // Dump the whole registration once per call (capped) so the
+              // stream descriptor's remaining fields can be read offline - this
+              // is the only place the push model's wiring is visible.
+              static std::atomic<uint32_t> dumped{0};
+              if (dumped.fetch_add(1, std::memory_order_relaxed) < 16) {
+                XELOGI(
+                    "JD4 _NUICAM 0x05 req[0..11]={:08X} {:08X} {:08X} {:08X} "
+                    "{:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
+                    uint32_t(req[0]), uint32_t(req[1]), uint32_t(req[2]),
+                    uint32_t(req[3]), uint32_t(req[4]), uint32_t(req[5]),
+                    uint32_t(req[6]), uint32_t(req[7]), uint32_t(req[8]),
+                    uint32_t(req[9]), uint32_t(req[10]), uint32_t(req[11]));
+              }
             }
             req[1] = 1u;  // connected
             req[2] = 1u;  // ready / streams available
@@ -5167,10 +5972,36 @@ dword_result_t XamNuiGetDeviceStatus_entry(
   status_ptr.Zero();
 
   const bool kinect_initialized = IsNuiReady();
-  const uint32_t status =
-      kinect_initialized ? kNuiHardwareStatusConnected | kNuiHardwareStatusReady
+  // Report the full device-status block the way the working reference fork
+  // does, not just the connected/ready bits: kNuiHardwareStatusActive (0x8)
+  // is the bit JD2019 (and other NUI titles that query the status once at
+  // boot, e.g. Just Dance 4) actually gate their "Kinect usable" state on,
+  // and the body fields let a title see a tracked player straight from the
+  // status query.
+  uint32_t status_word = 0;
+  if (kinect_initialized) {
+    status_word = kNuiHardwareStatusConnected | kNuiHardwareStatusActive |
+                  kNuiHardwareStatusReady;
+  }
+  const uint32_t tracked_count =
+      kinect_initialized ? GetNuiTrackedSkeletonCount() : 0;
+  const uint32_t tracking_id =
+      tracked_count ? GetNuiBestTrackingId() : kNuiInvalidTrackingId;
+  constexpr uint32_t kNuiBodyStatusConnected = 1;
+  constexpr uint32_t kNuiBodyStatusTracked = 2;
+  status_ptr->unk0 = status_word;
+  status_ptr->unk1 = kinect_initialized ? 1 : 0;
+  status_ptr->unk2 = kinect_initialized
+                         ? (tracked_count ? kNuiBodyStatusTracked
+                                          : kNuiBodyStatusConnected)
                          : 0;
-  status_ptr->status = status;
+  status_ptr->status = status_word;
+  status_ptr->unk4 = tracking_id;
+  status_ptr->unk5 = tracked_count;
+  XELOGI(
+      "XamNuiGetDeviceStatus: status_word={:08X} tracked_count={} "
+      "tracking_id={:08X}",
+      status_word, tracked_count, tracking_id);
   return kinect_initialized ? X_ERROR_SUCCESS : 0xC0050006;
 }
 DECLARE_XAM_EXPORT1(XamNuiGetDeviceStatus, kNone, kImplemented);
@@ -6326,7 +7157,16 @@ DECLARE_XAM_EXPORT1(XamUserNuiEnableBiometric, kNone, kImplemented);
 dword_result_t XamUserNuiGetEnrollmentIndex_entry(dword_t user_index,
                                                   lpdword_t index) {
   if (IsNuiReady() && index) {
-    *index = 0;
+    // Answer for the profile that was asked about. Reporting enrollment 0 for
+    // every user index - which is what this used to do, ignoring its own
+    // argument - tells a title that all of its players are the same enrolled
+    // person. User 0 keeps reporting 0 even with nobody tracked, so the
+    // single-player path is unchanged.
+    const uint32_t enrollment_index =
+        GetNuiEnrollmentIndexForUserIndex(user_index);
+    *index = enrollment_index != kNuiIdentityNoEnrollmentIndex
+                 ? enrollment_index
+                 : (user_index == 0 ? 0 : kNuiIdentityNoEnrollmentIndex);
     return X_E_SUCCESS;
   }
   return X_E_FAIL;
@@ -6357,9 +7197,23 @@ DECLARE_XAM_EXPORT1(XamNuiSkeletonScoreUpdate, kNone, kImplemented);
 dword_result_t XamNuiPlayerEngagementUpdate_entry(
     qword_t unk1, unknown_t unk2, lpvoid_t engagement_state, unknown_t r6,
     unknown_t r7, unknown_t r8) {
-  const uint32_t tracking_id = GetEngagedNuiTrackingId();
+  // Report on the player the title asked about. This used to answer with the
+  // one globally "engaged" body no matter which player was queried, so every
+  // slot of a multi-player title described the same person. The requested body
+  // is named by tracking id (as in XamNuiHudSetEngagedTrackingID); anything we
+  // cannot resolve to a body the sensor is reporting falls back to the engaged
+  // body, which is the previous behaviour.
+  const uint32_t requested_tracking_id = static_cast<uint32_t>(unk1);
+  const bool requested_is_known =
+      cvars::xam_nui_multiplayer_identity &&
+      requested_tracking_id != kNuiInvalidTrackingId &&
+      GetNuiPlayerSlot(requested_tracking_id) < kNuiPlayerSlotCount;
+  const uint32_t tracking_id =
+      requested_is_known ? requested_tracking_id : GetEngagedNuiTrackingId();
   const uint32_t tracked_count = GetNuiTrackedSkeletonCount();
-  const uint32_t best_index = GetNuiBestSkeletonIndex();
+  const uint32_t best_index = requested_is_known
+                                  ? GetNuiPlayerSlot(tracking_id)
+                                  : GetNuiBestSkeletonIndex();
   const uint32_t frame_number = GetNuiSkeletonFrameNumber();
   const bool has_player =
       tracked_count != 0 && tracking_id != kNuiInvalidTrackingId;
