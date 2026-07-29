@@ -922,6 +922,20 @@ void FindAndPatchNuiD3DTextureRoutes(Memory* memory, uint32_t consumer,
   // Match Xbox 360 SDK texture calls prepared from
   // NUI_IMAGE_FRAME::pFrameTexture at offset 0x14. A prepared r5 identifies
   // LockRect; level=0 without r5 identifies UnlockRect.
+  //
+  // The match is deliberately narrow: the texture pointer has to be loaded
+  // straight into r3 within the window. That is not merely a style preference -
+  // it is what makes the interception readable at all. Patching the `bl` with a
+  // faulting load removes the call barrier from the block, so Xenia's optimizer
+  // is free to delete the argument setup whose only consumer was that call.
+  // Just Dance 4's consumer 0x8288C6F0 does `lwz r28, 0x14(r10)` + `mr r3, r28`
+  // and then overwrites r3/r4/r5/r7 further down the same block; patching its
+  // call site made every one of those writes dead, so the handler saw the
+  // CALLER's registers (proven by a crash dump: r3 was the NTL object and r5
+  // the driver's frame pointer), failed to recognise the texture and took the
+  // forward path - which is how JD4 started hanging at boot. A `lwz` into r3 is
+  // a context store the optimizer keeps, which is why the titles matched here
+  // work. Do not relax this without a mechanism that keeps the call barrier.
   constexpr uint32_t kLwzR3FrameTextureMask = 0xFFE0FFFFu;
   constexpr uint32_t kLwzR3FrameTexture = 0x80600014u;
   constexpr uint32_t kLiR4Zero = 0x38800000u;
@@ -938,8 +952,11 @@ void FindAndPatchNuiD3DTextureRoutes(Memory* memory, uint32_t consumer,
     if (!call_p) {
       break;
     }
-    const uint32_t target = NuiDirectBranchTarget(
-        call_address, xe::load_and_swap<uint32_t>(call_p));
+    const uint32_t instruction = xe::load_and_swap<uint32_t>(call_p);
+    if (instruction == 0x7D8802A6u) {
+      break;  // next function's prologue; stop before scanning a stranger
+    }
+    const uint32_t target = NuiDirectBranchTarget(call_address, instruction);
     if (!target || !NuiScanRangeReadable(memory, target, sizeof(uint32_t))) {
       continue;
     }
@@ -4249,17 +4266,27 @@ bool Emulator::ExceptionCallback(Exception* ex) {
         return true;
       }
 
-      // Forward non-NUI textures to the original direct branch target.
+      // Forward non-NUI textures to the original direct branch target. The
+      // target may not have been translated yet - FindFunctionsWithAddress only
+      // reports what is already compiled - so resolve it, which compiles it on
+      // demand. Returning false here instead used to surface as an unhandled
+      // access violation on the patched call site, i.e. the title hanging.
       context->lr = guest_pc + sizeof(uint32_t);
-      for (auto* fn : processor()->FindFunctionsWithAddress(lock_rect_target)) {
-        if (fn && fn->is_guest()) {
+      if (auto* fn = processor()->ResolveFunction(lock_rect_target)) {
+        if (fn->is_guest()) {
           auto* target_fn = static_cast<cpu::GuestFunction*>(fn);
           ex->set_resume_pc(
               target_fn->MapGuestAddressToMachineCode(lock_rect_target));
           return true;
         }
       }
-      return false;
+      XELOGE(
+          "NUI D3DTexture_LockRect route {:08X}: cannot reach the original "
+          "{:08X} (texture {:08X}); skipping the lock",
+          guest_pc, lock_rect_target, texture);
+      ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
+          guest_pc + sizeof(uint32_t)));
+      return true;
     }
   }
 
@@ -4278,16 +4305,21 @@ bool Emulator::ExceptionCallback(Exception* ex) {
       }
 
       context->lr = guest_pc + sizeof(uint32_t);
-      for (auto* fn :
-           processor()->FindFunctionsWithAddress(unlock_rect_target)) {
-        if (fn && fn->is_guest()) {
+      if (auto* fn = processor()->ResolveFunction(unlock_rect_target)) {
+        if (fn->is_guest()) {
           auto* target_fn = static_cast<cpu::GuestFunction*>(fn);
           ex->set_resume_pc(
               target_fn->MapGuestAddressToMachineCode(unlock_rect_target));
           return true;
         }
       }
-      return false;
+      XELOGE(
+          "NUI D3DTexture_UnlockRect route {:08X}: cannot reach the original "
+          "{:08X} (texture {:08X}); skipping the unlock",
+          guest_pc, unlock_rect_target, texture);
+      ex->set_resume_pc(guest_function->MapGuestAddressToMachineCode(
+          guest_pc + sizeof(uint32_t)));
+      return true;
     }
   }
 

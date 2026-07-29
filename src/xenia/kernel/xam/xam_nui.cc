@@ -402,6 +402,51 @@ constexpr uint32_t kNuiD3DFlushInitialValue = 0xFFFF0000;
 constexpr uint32_t kNuiD3DTextureObjectSize = 128;
 constexpr uint32_t kNuiD3DTextureIdentifier = 0x4E554954;  // "NUIT"
 constexpr uint32_t kNuiD3DTextureFormatOffset = 0x1C;
+
+// Every pixel buffer a NUI D3DTexture sentinel points at is allocated here.
+//
+// The base address inside a texture fetch constant is a PHYSICAL address, and
+// the titles act on that: Just Dance 4's own D3DTexture_LockRect (0x825E08F0 ->
+// 0x825E0200 -> 0x825E0128) reads `[texture+0x20] & 0xFFFFF000` and hands it to
+// its physical-to-CPU conversion before returning pBits. A SystemHeapAlloc
+// buffer lives in the virtual heap and has no meaningful physical address, so
+// that conversion landed on memory nobody fills - a black, frozen camera and an
+// empty silhouette, with no way for the title to ever see a pixel. Allocating
+// from the guest physical heap (page-aligned, so `>> 12` is exact) makes the
+// title's own arithmetic resolve to the very bytes the host writes, with no
+// guest code patched at all.
+uint32_t AllocNuiImageBuffer(Memory* memory, uint32_t size) {
+  if (!memory || !size) {
+    return 0;
+  }
+  if (auto* heap = memory->LookupHeapByType(true, 4096)) {
+    uint32_t address = 0;
+    if (heap->Alloc(size, 4096,
+                    kMemoryAllocationReserve | kMemoryAllocationCommit,
+                    kMemoryProtectRead | kMemoryProtectWrite, false,
+                    &address)) {
+      return address;
+    }
+  }
+  // Better a working GPU path than no buffer at all; the CPU LockRect route
+  // then still depends on the interception in emulator.cc.
+  XELOGW(
+      "Kinect v1 NUI: no physical heap page for a {} byte image buffer; "
+      "falling back to the system heap (the title's own LockRect will not "
+      "resolve it)",
+      size);
+  return memory->SystemHeapAlloc(size, 4096);
+}
+
+// The value a texture fetch constant's base field must hold for `guest_address`.
+uint32_t NuiTextureFetchBase(uint32_t guest_address) {
+  auto* memory = kernel_state() ? kernel_state()->memory() : nullptr;
+  if (!memory) {
+    return guest_address;
+  }
+  const uint32_t physical = memory->GetPhysicalAddress(guest_address);
+  return physical == UINT32_MAX ? guest_address : physical;
+}
 constexpr uint32_t kNuiGpuTextureFetchTypeTexture = 2;
 constexpr uint32_t kNuiGpuTextureSignUnsigned = 0;
 constexpr uint32_t kNuiGpuTextureClampToEdge = 2;
@@ -773,6 +818,7 @@ class KinectV1SkeletonRuntime {
     sticky_tracked_ids_[0].store(0, std::memory_order_relaxed);
     sticky_tracked_ids_[1].store(0, std::memory_order_relaxed);
     ResetNuiPlayerSlots();
+    guest_slot_owner_.fill(kNuiInvalidTrackingId);
     latest_depth_valid_.store(false, std::memory_order_relaxed);
     pending_depth_timestamp_.store(0, std::memory_order_relaxed);
     pending_depth_frame_number_.store(0, std::memory_order_relaxed);
@@ -2972,7 +3018,7 @@ class KinectV1SkeletonRuntime {
     uint32_t flat_addr =
         depth_guest_addr_.load(std::memory_order_relaxed);
     if (!flat_addr) {
-      flat_addr = memory->SystemHeapAlloc(flat_size);
+      flat_addr = AllocNuiImageBuffer(memory, flat_size);
       if (!flat_addr) {
         return;
       }
@@ -2986,7 +3032,7 @@ class KinectV1SkeletonRuntime {
     uint32_t stride_addr =
         depth384_guest_addr_.load(std::memory_order_relaxed);
     if (!stride_addr) {
-      stride_addr = memory->SystemHeapAlloc(stride_size);
+      stride_addr = AllocNuiImageBuffer(memory, stride_size);
       if (!stride_addr) {
         return;
       }
@@ -2997,7 +3043,7 @@ class KinectV1SkeletonRuntime {
     uint32_t depth_only_stride_addr =
         depth_only384_guest_addr_.load(std::memory_order_relaxed);
     if (!depth_only_stride_addr) {
-      depth_only_stride_addr = memory->SystemHeapAlloc(stride_size);
+      depth_only_stride_addr = AllocNuiImageBuffer(memory, stride_size);
       if (!depth_only_stride_addr) {
         return;
       }
@@ -3010,7 +3056,7 @@ class KinectV1SkeletonRuntime {
     uint32_t depth_color_stride_addr =
         depth_color384_guest_addr_.load(std::memory_order_relaxed);
     if (!depth_color_stride_addr) {
-      depth_color_stride_addr = memory->SystemHeapAlloc(stride_size);
+      depth_color_stride_addr = AllocNuiImageBuffer(memory, stride_size);
       if (depth_color_stride_addr) {
         depth_color384_guest_addr_.store(depth_color_stride_addr,
                                          std::memory_order_relaxed);
@@ -3023,7 +3069,7 @@ class KinectV1SkeletonRuntime {
     uint32_t depth_color_only_stride_addr =
         depth_color_only384_guest_addr_.load(std::memory_order_relaxed);
     if (!depth_color_only_stride_addr) {
-      depth_color_only_stride_addr = memory->SystemHeapAlloc(stride_size);
+      depth_color_only_stride_addr = AllocNuiImageBuffer(memory, stride_size);
       if (depth_color_only_stride_addr) {
         depth_color_only384_guest_addr_.store(depth_color_only_stride_addr,
                                               std::memory_order_relaxed);
@@ -3041,7 +3087,8 @@ class KinectV1SkeletonRuntime {
         mini_depth_guest_addr_.load(std::memory_order_relaxed);
     if (!mini_addr) {
       mini_addr =
-          memory->SystemHeapAlloc(mini_width * mini_height * sizeof(uint16_t));
+          AllocNuiImageBuffer(memory,
+                              mini_width * mini_height * sizeof(uint16_t));
       if (mini_addr) {
         mini_depth_guest_addr_.store(mini_addr, std::memory_order_relaxed);
         XELOGI("Kinect v1 mini depth guest buffer 80x60 at {:08X}",
@@ -3051,7 +3098,7 @@ class KinectV1SkeletonRuntime {
     uint32_t mini128_addr =
         mini128_depth_guest_addr_.load(std::memory_order_relaxed);
     if (!mini128_addr) {
-      mini128_addr = memory->SystemHeapAlloc(mini_stride_width * mini_height *
+      mini128_addr = AllocNuiImageBuffer(memory, mini_stride_width * mini_height *
                                              sizeof(uint16_t));
       if (mini128_addr) {
         mini128_depth_guest_addr_.store(mini128_addr,
@@ -3064,7 +3111,7 @@ class KinectV1SkeletonRuntime {
         mini128_depth_only_guest_addr_.load(std::memory_order_relaxed);
     if (!mini128_depth_only_addr) {
       mini128_depth_only_addr =
-          memory->SystemHeapAlloc(mini_stride_width * mini_height *
+          AllocNuiImageBuffer(memory, mini_stride_width * mini_height *
                                   sizeof(uint16_t));
       if (mini128_depth_only_addr) {
         mini128_depth_only_guest_addr_.store(mini128_depth_only_addr,
@@ -3159,6 +3206,21 @@ class KinectV1SkeletonRuntime {
           color_only_row[x * 2 + 1] =
               static_cast<uint8_t>(depth_only & 0xFF);
         }
+      }
+    }
+    // These buffers now live in physical memory (see AllocNuiImageBuffer), so
+    // the GPU can sample the sentinel textures that point at them - but the
+    // host writes them through a mapping that never page-faults, so nothing
+    // else would tell the texture cache to re-upload. Same reasoning as the
+    // title surface below.
+    for (const auto& written :
+         {std::pair{stride_addr, stride_size},
+          std::pair{depth_only_stride_addr, stride_size},
+          std::pair{depth_color_stride_addr, stride_size},
+          std::pair{depth_color_only_stride_addr, stride_size},
+          std::pair{flat_addr, flat_size}}) {
+      if (written.first) {
+        NotifyGpuMemoryWritten(written.first, written.second);
       }
     }
     // The GPU samples THIS physical surface for the DC3/DC1 silhouette, NOT the
@@ -3490,7 +3552,7 @@ class KinectV1SkeletonRuntime {
     auto* memory = kernel_state()->memory();
     uint32_t addr = color_guest_addr_.load(std::memory_order_relaxed);
     if (!addr) {
-      addr = memory->SystemHeapAlloc(kNuiColorWidth * kNuiColorHeight * 4);
+      addr = AllocNuiImageBuffer(memory, kNuiColorWidth * kNuiColorHeight * 4);
       if (!addr) {
         return;
       }
@@ -3501,7 +3563,8 @@ class KinectV1SkeletonRuntime {
     uint32_t yuv_addr =
         color_yuv_guest_addr_.load(std::memory_order_relaxed);
     if (!yuv_addr) {
-      yuv_addr = memory->SystemHeapAlloc(kNuiColorWidth * kNuiColorHeight * 2);
+      yuv_addr =
+          AllocNuiImageBuffer(memory, kNuiColorWidth * kNuiColorHeight * 2);
       if (yuv_addr) {
         color_yuv_guest_addr_.store(yuv_addr, std::memory_order_relaxed);
         XELOGI("Kinect v1 YUV color guest buffer 640x480 pitch 1280 at {:08X}",
@@ -3974,7 +4037,52 @@ class KinectV1SkeletonRuntime {
     }
 
     std::array<bool, kNuiSkeletonCount> copied{};
-    uint32_t next_guest_index = 0;
+    // Sticky guest slots. Without this a body's guest index is only its rank in
+    // the compaction below, so the instant the primary body drops to
+    // position-only it stops being copied first and a second body slides into
+    // guest slot 0 - then they swap back when it recovers. Measured on
+    // 2026-07-28 with two bodies present: ids 54 and 106 exchanged guest slots
+    // mid-session. Titles treat the guest slot as an identity (Just Dance 4
+    // stores it in the Kinect player record its coach binding hangs off), so a
+    // swap silently hands one dancer's coach to the other person. Each body
+    // therefore keeps the index it already holds.
+    //
+    // Guest slot 0 is NOT part of that: it is reserved for the primary body for
+    // as long as one exists, held even on frames where that body is only
+    // position-only - which is precisely the dropout that let the other body
+    // steal it. Reserving it also repairs the first version of this code, which
+    // let a body that had merely *once* owned slot 0 keep it: a ghost body
+    // (a curtain, id 8) claimed slot 0 during start-up, kept it through the
+    // whole 30 s player-slot grace, and pushed the real dancer to slot 1 -
+    // Just Dance 4 then bound its coach to skeleton 1 and scored nothing
+    // (move_evals fell from 70 to 0). A body that is not the primary never gets
+    // slot 0, so no ghost can squat there.
+    std::array<uint32_t, kNuiSkeletonCount> next_slot_owner;
+    next_slot_owner.fill(kNuiInvalidTrackingId);
+    const bool have_primary = bound_tracking_id != kNuiInvalidTrackingId;
+    if (have_primary) {
+      next_slot_owner[0] = bound_tracking_id;
+    }
+    auto claim_guest_index = [&](uint32_t tracking_id) -> uint32_t {
+      if (have_primary && tracking_id == bound_tracking_id) {
+        return 0;
+      }
+      const uint32_t first = have_primary ? 1u : 0u;
+      for (uint32_t i = first; i < kNuiSkeletonCount; ++i) {
+        if (guest_slot_owner_[i] == tracking_id &&
+            next_slot_owner[i] == kNuiInvalidTrackingId) {
+          next_slot_owner[i] = tracking_id;
+          return i;
+        }
+      }
+      for (uint32_t i = first; i < kNuiSkeletonCount; ++i) {
+        if (next_slot_owner[i] == kNuiInvalidTrackingId) {
+          next_slot_owner[i] = tracking_id;
+          return i;
+        }
+      }
+      return kNuiSkeletonCount;
+    };
     auto copy_skeleton = [&](uint32_t host_index, uint32_t guest_index,
                              bool bound) {
       const auto& host_skeleton = host_frame.skeleton_data[host_index];
@@ -4090,39 +4198,77 @@ class KinectV1SkeletonRuntime {
       copied[host_index] = true;
     };
 
+    // The bound body still claims first, so on a fresh session the player the
+    // title cares about lands in guest slot 0.
     if (bound_tracking_id != kNuiInvalidTrackingId) {
       for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
         const auto& host_skeleton = host_frame.skeleton_data[i];
         if (host_skeleton.tracking_state == kNuiSkeletonTracked &&
             host_skeleton.tracking_id == bound_tracking_id) {
-          copy_skeleton(i, next_guest_index++, true);
+          const uint32_t guest_index = claim_guest_index(bound_tracking_id);
+          if (guest_index < kNuiSkeletonCount) {
+            copy_skeleton(i, guest_index, true);
+          }
           break;
         }
       }
     }
 
     for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-      if (next_guest_index >= kNuiSkeletonCount) {
-        break;
-      }
-      if (copied[i] ||
-          host_frame.skeleton_data[i].tracking_state != kNuiSkeletonTracked) {
+      const auto& host_skeleton = host_frame.skeleton_data[i];
+      if (copied[i] || host_skeleton.tracking_state != kNuiSkeletonTracked) {
         continue;
       }
-      copy_skeleton(i, next_guest_index++, false);
+      const uint32_t guest_index = claim_guest_index(host_skeleton.tracking_id);
+      if (guest_index >= kNuiSkeletonCount) {
+        break;
+      }
+      copy_skeleton(i, guest_index, false);
     }
 
     for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-      if (next_guest_index >= kNuiSkeletonCount) {
-        break;
-      }
+      const auto& host_skeleton = host_frame.skeleton_data[i];
       if (copied[i] ||
-          host_frame.skeleton_data[i].tracking_state !=
-              kNuiSkeletonPositionOnly) {
+          host_skeleton.tracking_state != kNuiSkeletonPositionOnly) {
         continue;
       }
-      copy_skeleton(i, next_guest_index++, false);
+      const uint32_t guest_index = claim_guest_index(host_skeleton.tracking_id);
+      if (guest_index >= kNuiSkeletonCount) {
+        break;
+      }
+      copy_skeleton(i, guest_index, false);
     }
+
+    // Carry ownership forward for bodies that were not in this frame, so a
+    // momentary dropout does not cost them their slot. An owner the player-slot
+    // registry has already let go (its grace period expired) is cleared, and in
+    // any case a stale owner never blocks a new body - the last pass of
+    // claim_guest_index ignores ownership entirely.
+    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+      if (next_slot_owner[i] != kNuiInvalidTrackingId) {
+        continue;
+      }
+      const uint32_t previous = guest_slot_owner_[i];
+      if (previous == kNuiInvalidTrackingId ||
+          GetNuiPlayerSlot(previous) >= kNuiPlayerSlotCount) {
+        continue;
+      }
+      bool moved_elsewhere = false;
+      for (uint32_t j = 0; j < kNuiSkeletonCount && !moved_elsewhere; ++j) {
+        moved_elsewhere = next_slot_owner[j] == previous;
+      }
+      if (!moved_elsewhere) {
+        next_slot_owner[i] = previous;
+      }
+    }
+    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+      if (guest_slot_owner_[i] != next_slot_owner[i] &&
+          next_slot_owner[i] != kNuiInvalidTrackingId) {
+        XELOGI("Kinect v1 guest skeleton slot {} now holds tracking id {}", i,
+               next_slot_owner[i]);
+      }
+    }
+    guest_slot_owner_ = next_slot_owner;
   }
 
   void StartSkeletonPoller() {
@@ -4454,6 +4600,14 @@ class KinectV1SkeletonRuntime {
   // across frames where the SDK drops the floor plane. Skeleton poller thread.
   float gravity_up_[3] = {0.0f, 1.0f, 0.0f};
   bool gravity_up_valid_ = false;
+  // Which tracking id owns each guest skeleton slot, so a body keeps the same
+  // slot for as long as the player-slot registry knows it. Skeleton poller
+  // thread only (written at the end of ConvertSkeletonFrameToGuest).
+  std::array<uint32_t, kNuiSkeletonCount> guest_slot_owner_ = [] {
+    std::array<uint32_t, kNuiSkeletonCount> slots{};
+    slots.fill(kNuiInvalidTrackingId);
+    return slots;
+  }();
 };
 
 KinectV1SkeletonRuntime& GetKinectV1SkeletonRuntime() {
@@ -4896,7 +5050,7 @@ void WriteNuiDepthTextureFetch(uint8_t* texture, uint32_t depth_base,
                                uint32_t width, uint32_t height,
                                uint32_t stride_pixels) {
   const uint32_t pitch_field = stride_pixels >> 5;
-  const uint32_t base_address_field = depth_base >> 12;
+  const uint32_t base_address_field = NuiTextureFetchBase(depth_base) >> 12;
   const uint32_t width_minus_one = width - 1;
   const uint32_t height_minus_one = height - 1;
 
@@ -4954,7 +5108,7 @@ void WriteNuiDepthTextureFetch(uint8_t* texture, uint32_t depth_base,
 void WriteNuiColorTextureFetch(uint8_t* texture, uint32_t image_base,
                                bool yuv) {
   const uint32_t pitch_field = kNuiD3DColorWidth >> 5;
-  const uint32_t base_address_field = image_base >> 12;
+  const uint32_t base_address_field = NuiTextureFetchBase(image_base) >> 12;
 
   uint32_t fetch[6] = {};
   fetch[0] = kNuiGpuTextureFetchTypeTexture |
