@@ -832,13 +832,6 @@ class KinectV1SkeletonRuntime {
     latest_color_timestamp_.store(0, std::memory_order_relaxed);
     latest_color_frame_number_.store(0, std::memory_order_relaxed);
     color_guest_valid_.store(false, std::memory_order_relaxed);
-    {
-      std::lock_guard<std::mutex> color_view_lock(color_view_mutex_);
-      color_view_locked_ = false;
-      color_view_center_x_ = 0.0f;
-      color_view_center_y_ = 0.0f;
-      color_view_last_real_head_time_ = {};
-    }
     sensor_count_ = 0;
     started_ = false;
   }
@@ -1187,25 +1180,6 @@ class KinectV1SkeletonRuntime {
                : 0;
   }
 
-  bool CopyColorViewArea(uint32_t* digital_zoom, int32_t* center_x,
-                         int32_t* center_y) {
-    if (!digital_zoom || !center_x || !center_y) {
-      return false;
-    }
-    *digital_zoom = kNuiImageDigitalZoom1x;
-    *center_x = 0;
-    *center_y = 0;
-    // When Xenia is not pre-cropping the colour buffer, report a full-frame
-    // view area (zoom 1x, centre 0,0) to match the uncropped image the title
-    // gets. The title then crops the full colour itself from the skeleton head,
-    // which is what makes the face-follow thumbnail track. Only synthesise a
-    // head-following digital-zoom view area when we actually crop the buffer.
-    if (!cvars::xam_nui_color_crop_to_view) {
-      return false;
-    }
-    return BuildColorViewAreaFromSkeleton(digital_zoom, center_x, center_y);
-  }
-
   HRESULT GetElevationAngle(int32_t* angle) {
     if (!angle) {
       return E_INVALIDARG;
@@ -1348,6 +1322,44 @@ class KinectV1SkeletonRuntime {
     if (callback) {
       EnsureTiltDispatchThread();
     }
+  }
+
+  // Depth pixel (320x240, packed depth<<3|player) -> colour pixel (640x480),
+  // the real sensor's depth-to-colour registration. This is the host half of
+  // the guest NuipImageGetColorPixelCoordinatesFromDepthPixel hook: on real
+  // hardware that function evaluates calibration polynomials loaded from the
+  // sensor's flash, which the emulator cannot synthesize - but the SAME sensor
+  // is plugged into this PC, so the PC SDK's identically-named export computes
+  // the identical mapping from the real calibration.
+  bool MapDepthPixelToColor(int32_t depth_x, int32_t depth_y,
+                            uint16_t packed_depth, int32_t* color_x,
+                            int32_t* color_y) {
+    if (!color_x || !color_y) {
+      return false;
+    }
+    if (EnsureKinectComInitializedForCurrentThread()) {
+      LONG mapped_x = 0;
+      LONG mapped_y = 0;
+      const HRESULT hr =
+          sensor_ ? sensor_->NuiImageGetColorPixelCoordinatesFromDepthPixel(
+                        kNuiImageResolution640x480, nullptr, depth_x, depth_y,
+                        packed_depth, &mapped_x, &mapped_y)
+          : nui_image_get_color_pixel_coordinates_from_depth_pixel_
+              ? nui_image_get_color_pixel_coordinates_from_depth_pixel_(
+                    kNuiImageResolution640x480, nullptr, depth_x, depth_y,
+                    packed_depth, &mapped_x, &mapped_y)
+              : E_NOTIMPL;
+      if (SUCCEEDED(hr)) {
+        *color_x = mapped_x;
+        *color_y = mapped_y;
+        return true;
+      }
+    }
+    // Fallback when the SDK depth->colour registration is unavailable: the
+    // 640x480 colour image is the 320x240 depth image scaled 2x.
+    *color_x = depth_x * 2;
+    *color_y = depth_y * 2;
+    return true;
   }
 
  private:
@@ -2059,132 +2071,8 @@ class KinectV1SkeletonRuntime {
                                      &packed_depth)) {
       return false;
     }
-    HRESULT hr = E_NOTIMPL;
-    if (EnsureKinectComInitializedForCurrentThread()) {
-      LONG mapped_x = 0;
-      LONG mapped_y = 0;
-      hr = sensor_ ? sensor_->NuiImageGetColorPixelCoordinatesFromDepthPixel(
-                         kNuiImageResolution640x480, nullptr, depth_x, depth_y,
-                         packed_depth, &mapped_x, &mapped_y)
-           : nui_image_get_color_pixel_coordinates_from_depth_pixel_
-               ? nui_image_get_color_pixel_coordinates_from_depth_pixel_(
-                     kNuiImageResolution640x480, nullptr, depth_x, depth_y,
-                     packed_depth, &mapped_x, &mapped_y)
-               : E_NOTIMPL;
-      if (SUCCEEDED(hr)) {
-        *color_x = mapped_x;
-        *color_y = mapped_y;
-        return true;
-      }
-    }
-    // Fallback when the SDK depth->colour registration is unavailable: the
-    // 640x480 colour image is the 320x240 depth image scaled 2x.
-    *color_x = depth_x * 2;
-    *color_y = depth_y * 2;
-    return true;
-  }
-
-  bool BuildColorViewAreaFromSkeleton(uint32_t* digital_zoom,
-                                      int32_t* center_x, int32_t* center_y) {
-    if (!digital_zoom || !center_x || !center_y) {
-      return false;
-    }
-
-    X_NUI_SKELETON_FRAME frame = {};
-    const bool frame_valid =
-        latest_skeleton_frame_valid_.load(std::memory_order_acquire);
-    if (frame_valid) {
-      std::lock_guard<std::mutex> lock(latest_skeleton_frame_mutex_);
-      frame = latest_skeleton_frame_;
-    }
-
-    bool have_real_head = false;
-    int32_t target_center_x = 0;
-    int32_t target_center_y = 0;
-    const uint32_t best_tracking_id =
-        best_tracking_id_.load(std::memory_order_relaxed);
-    for (uint32_t i = 0; frame_valid && i < kNuiSkeletonCount; ++i) {
-      const auto& skeleton = frame.skeleton_data[i];
-      if (skeleton.tracking_state != kNuiSkeletonTracked) {
-        continue;
-      }
-      if (best_tracking_id && skeleton.tracking_id != best_tracking_id) {
-        continue;
-      }
-      constexpr uint32_t kHeadJoint = 3;
-      constexpr int32_t kInferred = 1;  // NUI_SKELETON_POSITION_INFERRED
-      // The SDK's own position-only continuity joint is marked inferred and is
-      // unreliable (its body-centre estimate can be over half a frame from the
-      // real head), so by default only snap the face crop to a TRACKED head.
-      // But when xam_nui_synthesize_head_for_facecam is on, an inferred head is
-      // our deliberate synthesized estimate (body centre + fixed offset) that
-      // exists precisely to keep the crop following through the position-only
-      // frames the real Kinect spends most of its time in. Accept it then, or
-      // the host crop disables itself (view-area valid=0) >90% of the time and
-      // the colour feed never zooms onto the player.
-      const int32_t head_state =
-          skeleton.skeleton_position_tracking_state[kHeadJoint];
-      const bool head_usable =
-          head_state == kNuiSkeletonTracked ||
-          (cvars::xam_nui_synthesize_head_for_facecam &&
-           head_state == kInferred);
-      if (!head_usable) {
-        continue;
-      }
-      int32_t head_color_x = 0;
-      int32_t head_color_y = 0;
-      if (!GetColorCoordinatesForSkeletonPoint(
-              skeleton.skeleton_positions[kHeadJoint], &head_color_x,
-              &head_color_y)) {
-        continue;
-      }
-      // The skeleton HEAD joint projects to the top of the head, which sits
-      // high in the colour frame; a tight crop centred there clamps to the top
-      // edge and shows above the face. Bias the centre down (and allow X trim)
-      // so the crop frames the face. Tunable per camera height/tilt via cvars.
-      target_center_x = std::clamp<int32_t>(
-          head_color_x - 320 + cvars::xam_nui_color_view_x_offset, -319, 319);
-      target_center_y = std::clamp<int32_t>(
-          head_color_y - 240 + cvars::xam_nui_color_view_y_offset, -239, 239);
-      have_real_head = true;
-      break;
-    }
-
-    constexpr auto kHeadLockHold = std::chrono::milliseconds(700);
-    constexpr float kHeadJitterDeadZonePixels = 6.0f;
-    constexpr float kHeadFollowSmoothing = 0.25f;
-    const auto now = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> color_view_lock(color_view_mutex_);
-    if (have_real_head) {
-      if (!color_view_locked_) {
-        color_view_center_x_ = static_cast<float>(target_center_x);
-        color_view_center_y_ = static_cast<float>(target_center_y);
-        color_view_locked_ = true;
-      } else {
-        const auto follow_axis = [=](float current, float target) {
-          const float delta = target - current;
-          return std::abs(delta) <= kHeadJitterDeadZonePixels
-                     ? current
-                     : current + delta * kHeadFollowSmoothing;
-        };
-        color_view_center_x_ = follow_axis(color_view_center_x_,
-                                           static_cast<float>(target_center_x));
-        color_view_center_y_ = follow_axis(color_view_center_y_,
-                                           static_cast<float>(target_center_y));
-      }
-      color_view_last_real_head_time_ = now;
-    } else if (!color_view_locked_ ||
-               now - color_view_last_real_head_time_ > kHeadLockHold) {
-      color_view_locked_ = false;
-      return false;
-    }
-
-    *digital_zoom = kNuiImageDigitalZoom2x;
-    *center_x = std::clamp<int32_t>(
-        static_cast<int32_t>(std::lround(color_view_center_x_)), -319, 319);
-    *center_y = std::clamp<int32_t>(
-        static_cast<int32_t>(std::lround(color_view_center_y_)), -239, 239);
-    return true;
+    return MapDepthPixelToColor(depth_x, depth_y, packed_depth, color_x,
+                                color_y);
   }
 
   bool HasImageFrameReader() const {
@@ -3441,46 +3329,6 @@ class KinectV1SkeletonRuntime {
     SignalJd4CameraFrame(memory);
   }
 
-  static void CopyColorWithViewArea(const std::vector<uint8_t>& source,
-                                    uint8_t* destination,
-                                    uint32_t digital_zoom, int32_t center_x,
-                                    int32_t center_y) {
-    if (digital_zoom != kNuiImageDigitalZoom2x) {
-      std::memcpy(destination, source.data(), source.size());
-      return;
-    }
-
-    const int32_t zoom_percent =
-        std::clamp(cvars::xam_nui_color_crop_zoom_percent, 100, 200);
-    const int32_t crop_width = kNuiColorWidth * 100 / zoom_percent;
-    const int32_t crop_height = kNuiColorHeight * 100 / zoom_percent;
-    const int32_t center_abs_x =
-        std::clamp<int32_t>(kNuiColorWidth / 2 + center_x, crop_width / 2,
-                            kNuiColorWidth - crop_width / 2);
-    const int32_t center_abs_y =
-        std::clamp<int32_t>(kNuiColorHeight / 2 + center_y, crop_height / 2,
-                            kNuiColorHeight - crop_height / 2);
-    const int32_t left =
-        std::clamp<int32_t>(center_abs_x - crop_width / 2, 0,
-                            kNuiColorWidth - crop_width);
-    const int32_t top =
-        std::clamp<int32_t>(center_abs_y - crop_height / 2, 0,
-                            kNuiColorHeight - crop_height);
-
-    for (uint32_t y = 0; y < kNuiColorHeight; ++y) {
-      const uint32_t src_y =
-          static_cast<uint32_t>(top + y * crop_height / kNuiColorHeight);
-      const uint8_t* src_row =
-          source.data() + src_y * kNuiColorWidth * 4;
-      uint8_t* dst_row = destination + y * kNuiColorWidth * 4;
-      for (uint32_t x = 0; x < kNuiColorWidth; ++x) {
-        const uint32_t src_x =
-            static_cast<uint32_t>(left + x * crop_width / kNuiColorWidth);
-        std::memcpy(dst_row + x * 4, src_row + src_x * 4, 4);
-      }
-    }
-  }
-
   static void CopyHostBgraToGuestXrgb(const uint8_t* source,
                                       uint8_t* destination,
                                       size_t pixel_count) {
@@ -3582,23 +3430,13 @@ class KinectV1SkeletonRuntime {
       if (latest_color_.size() != kNuiColorWidth * kNuiColorHeight * 4) {
         return;
       }
-      uint32_t digital_zoom = kNuiImageDigitalZoom1x;
-      int32_t view_center_x = 0;
-      int32_t view_center_y = 0;
-      const bool view_area_valid =
-          CopyColorViewArea(&digital_zoom, &view_center_x, &view_center_y);
-      std::vector<uint8_t> viewed_color;
+      // The full, uncropped sensor frame - what a console delivers. Titles
+      // that follow the face (Just Dance's PlayerHeadImage) crop it themselves
+      // from the skeleton via the depth->colour registration, which the
+      // NuipImageGetColorPixelCoordinatesFromDepthPixel hook now answers with
+      // the real sensor's calibration; host-side cropping here only ever
+      // double-cropped against that.
       const uint8_t* color_source = latest_color_.data();
-      // Crop the colour to the head-following digital-zoom view area (the SDK
-      // behaviour) when enabled; titles that display the feed as-is (Just
-      // Dance's face thumbnail) need the stream pre-cropped onto the head.
-      if (cvars::xam_nui_color_crop_to_view && view_area_valid &&
-          digital_zoom == kNuiImageDigitalZoom2x) {
-        viewed_color.resize(latest_color_.size());
-        CopyColorWithViewArea(latest_color_, viewed_color.data(),
-                              digital_zoom, view_center_x, view_center_y);
-        color_source = viewed_color.data();
-      }
       CopyHostBgraToGuestXrgb(color_source, dst,
                               kNuiColorWidth * kNuiColorHeight);
       if (yuv_dst) {
@@ -4120,81 +3958,12 @@ class KinectV1SkeletonRuntime {
             host_skeleton.skeleton_position_tracking_state[j];
       }
       guest_skeleton.quality_flags = host_skeleton.quality_flags;
-      // Face-cam continuity: titles (e.g. Just Dance) centre the colour
-      // thumbnail on the HEAD joint of a FULLY TRACKED body, and size the
-      // digital zoom from the HEAD<->SHOULDER_CENTER distance projected into
-      // colour space (JD_PlayerHeadImage::getClipTextureDataFromBone). Host
-      // tracking flickers tracked_count 1<->0, so most frames arrive
-      // position-only (no joints) and the thumbnail sticks on a fixed point.
-      // Present a position-only body as tracked with HEAD and SHOULDER_CENTER
-      // joints inferred from the reported body centre, matching the standing
-      // reference pose offsets (head ~0.78 m, shoulder-centre ~0.55 m above the
-      // hip-centred body position). Both joints are required: with only HEAD
-      // filled, the title's head<->shoulder span collapses to a near-zero/garbage
-      // shoulder at the origin, so the zoom radius clamps to the full frame and
-      // never magnifies. Only these two joints are filled; the rest stay
-      // NOT_TRACKED so dance scoring, which needs the full body, still treats
-      // this as a non-scoring skeleton.
-      bool synthesized_facecam_body = false;
-      if (cvars::xam_nui_synthesize_head_for_facecam && guest_index == 0 &&
-          host_skeleton.tracking_state == kNuiSkeletonPositionOnly &&
-          host_skeleton.position.z > 1e-4f) {
-        synthesized_facecam_body = true;
-        guest_skeleton.tracking_state = kNuiSkeletonTracked;
-        constexpr uint32_t kShoulderCenterJoint = 2;
-        constexpr uint32_t kHeadJoint = 3;
-        constexpr int32_t kInferred = 1;  // NUI_SKELETON_POSITION_INFERRED
-        // Keep the tuned head height (sets the crop centre); only ADD the
-        // shoulder so the title's zoom radius has a valid second point.
-        constexpr float kHeadAboveBody = 0.70f;
-        // Standing-pose head/shoulder-centre gap (1.78 - 1.55 m); the title
-        // sizes the digital zoom from this span, so it must stay realistic.
-        constexpr float kHeadToShoulder = 0.23f;
-        auto& head = guest_skeleton.skeleton_positions[kHeadJoint];
-        head.x = host_skeleton.position.x;
-        head.y = host_skeleton.position.y + kHeadAboveBody;
-        head.z = host_skeleton.position.z;
-        head.w = 1.0f;
-        guest_skeleton.skeleton_position_tracking_state[kHeadJoint] = kInferred;
-        auto& shoulder = guest_skeleton.skeleton_positions[kShoulderCenterJoint];
-        shoulder.x = host_skeleton.position.x;
-        shoulder.y = host_skeleton.position.y + kHeadAboveBody - kHeadToShoulder;
-        shoulder.z = host_skeleton.position.z;
-        shoulder.w = 1.0f;
-        guest_skeleton.skeleton_position_tracking_state[kShoulderCenterJoint] =
-            kInferred;
-      }
-      // Face-cam vertical framing for synthesized continuity bodies only. Do
-      // not move real tracked HEAD/SHOULDER_CENTER joints: titles use those in
-      // their leveled scoring pose, and the DC1/DC3 score fix depends on the
-      // skeleton remaining raw apart from vNormalToGravity.
-      if (synthesized_facecam_body &&
-          cvars::xam_nui_facecam_head_drop > 0.0) {
-        constexpr uint32_t kShoulderCenterJoint = 2;
-        constexpr uint32_t kHeadJoint = 3;
-        if (guest_skeleton.skeleton_position_tracking_state[kHeadJoint] != 0 &&
-            guest_skeleton
-                    .skeleton_position_tracking_state[kShoulderCenterJoint] !=
-                0) {
-          auto& head = guest_skeleton.skeleton_positions[kHeadJoint];
-          auto& shoulder = guest_skeleton.skeleton_positions[kShoulderCenterJoint];
-          const float f =
-              static_cast<float>(cvars::xam_nui_facecam_head_drop);
-          const float hx = head.x, hy = head.y, hz = head.z;
-          const float sx = shoulder.x, sy = shoulder.y, sz = shoulder.z;
-          // Shift vector = f * (head - shoulder), i.e. f of the neck length,
-          // pointing up the neck; subtract it from both to slide the pair down.
-          const float vx = f * (hx - sx);
-          const float vy = f * (hy - sy);
-          const float vz = f * (hz - sz);
-          head.x = hx - vx;
-          head.y = hy - vy;
-          head.z = hz - vz;
-          shoulder.x = sx - vx;
-          shoulder.y = sy - vy;
-          shoulder.z = sz - vz;
-        }
-      }
+      // The skeleton is published RAW - no synthesized joints, no head/shoulder
+      // nudging. Just Dance's face-follow thumbnail crops the colour frame from
+      // HEAD/SHOULDER_CENTER via the depth->colour registration, which the
+      // NuipImageGetColorPixelCoordinatesFromDepthPixel hook now answers with
+      // the real sensor's calibration; the joint-perturbing workarounds that
+      // used to compensate for that missing mapping were retired with it.
       copied[host_index] = true;
     };
 
@@ -4408,7 +4177,6 @@ class KinectV1SkeletonRuntime {
   }
 
   mutable std::mutex latest_skeleton_frame_mutex_;
-  std::mutex color_view_mutex_;
   std::mutex mutex_;
   std::mutex skeleton_poll_mutex_;
   std::mutex skeleton_delivery_mutex_;
@@ -4585,10 +4353,6 @@ class KinectV1SkeletonRuntime {
   std::atomic<uint32_t> color_frame_count_ = 0;
   std::atomic<uint32_t> color_guest_addr_ = 0;
   std::atomic<uint32_t> color_yuv_guest_addr_ = 0;
-  bool color_view_locked_ = false;
-  float color_view_center_x_ = 0.0f;
-  float color_view_center_y_ = 0.0f;
-  std::chrono::steady_clock::time_point color_view_last_real_head_time_{};
   std::atomic<uint32_t> last_logged_tracked_count_ =
       std::numeric_limits<uint32_t>::max();
   std::atomic<uint32_t> last_logged_position_only_count_ =
@@ -5449,16 +5213,31 @@ bool GetNuiColorViewArea(uint32_t* digital_zoom, int32_t* center_x,
   if (!digital_zoom || !center_x || !center_y) {
     return false;
   }
+  // Always the full frame: nothing in the host ever applies a digital zoom to
+  // the colour stream, so the view area in every NUI_IMAGE_FRAME is 1x/centred
+  // - matching a console with no zoom requested.
   *digital_zoom = kNuiImageDigitalZoom1x;
   *center_x = 0;
   *center_y = 0;
+  return false;
+}
+
+bool MapNuiDepthPixelToColor(int32_t depth_x, int32_t depth_y,
+                             uint16_t packed_depth, int32_t* color_x,
+                             int32_t* color_y) {
 #if XE_PLATFORM_WIN32
   auto& runtime = GetKinectV1SkeletonRuntime();
-  if (runtime.IsReady()) {
-    return runtime.CopyColorViewArea(digital_zoom, center_x, center_y);
+  runtime.EnsureStarted();
+  return runtime.MapDepthPixelToColor(depth_x, depth_y, packed_depth, color_x,
+                                      color_y);
+#else
+  if (!color_x || !color_y) {
+    return false;
   }
+  *color_x = depth_x * 2;
+  *color_y = depth_y * 2;
+  return true;
 #endif
-  return false;
 }
 
 uint32_t GetNuiImageFrameNodeGuestAddress(uint32_t image_type,

@@ -147,6 +147,9 @@ bool IsNuiImageTextureGuestAddress(uint32_t texture);
 bool LockNuiImageTextureToGuest(uint32_t texture, uint32_t level,
                                 uint32_t locked_rect, uint32_t rect,
                                 uint32_t flags);
+bool MapNuiDepthPixelToColor(int32_t depth_x, int32_t depth_y,
+                             uint16_t packed_depth, int32_t* color_x,
+                             int32_t* color_y);
 }  // namespace xam
 }  // namespace kernel
 
@@ -214,6 +217,7 @@ std::atomic<uint32_t> g_nui_set_frame_end_event_hook{0};
 std::atomic<uint32_t> g_nui_image_stream_open_hook{0};
 std::atomic<uint32_t> g_nui_image_stream_get_next_frame_hook{0};
 std::atomic<uint32_t> g_nui_image_stream_release_frame_hook{0};
+std::atomic<uint32_t> g_nui_image_color_coords_hook{0};
 constexpr size_t kNuiTextureRouteCapacity = 64;
 std::array<std::atomic<uint32_t>, kNuiTextureRouteCapacity>
     g_nui_d3d_texture_lock_calls{};
@@ -238,6 +242,8 @@ void NuiImageStreamGetNextFrameTrampoline(cpu::ppc::PPCContext* context,
                                           kernel::KernelState* kernel_state);
 void NuiImageStreamReleaseFrameTrampoline(cpu::ppc::PPCContext* context,
                                           kernel::KernelState* kernel_state);
+void NuiImageColorCoordsTrampoline(cpu::ppc::PPCContext* context,
+                                   kernel::KernelState* kernel_state);
 void Jd4GetTrackingStateTrampoline(cpu::ppc::PPCContext* context,
                                    kernel::KernelState* kernel_state);
 void Jd4IsPlayerTrackedTrampoline(cpu::ppc::PPCContext* context,
@@ -686,6 +692,66 @@ uint32_t FindNuiSetFrameEndEvent(Memory* memory,
   return 0;
 }
 
+// nuiapi.lib's internal NuipImageGetColorPixelCoordinatesFromDepthPixel - the
+// depth->colour registration every title's face-follow / colour-space mapping
+// funnels through. Identified by its opening coordinate math, verified
+// instruction-identical between the XDK sep13 nuiapi.lib (symbol-named) and
+// Just Dance 4's shipped image:
+//   slwi   r11, r5, 1        ; depth_x * 2          (54AB083C)
+//   slwi   r29, r6, 1        ; depth_y * 2          (54DD083C)
+//   subfic r30, r11, 0x27F   ; 639 - depth_x*2      (23CB027F)
+// The 639-minus-mirror into exactly these registers appears nowhere else in
+// the image. The function entry is the nearest preceding `mflr r12`.
+uint32_t FindNuiImageColorCoordsFunction(Memory* memory,
+                                         const NuiCodeRange& scan_range) {
+  static constexpr uint32_t kSignature[] = {0x54AB083Cu, 0x54DD083Cu,
+                                            0x23CB027Fu};
+  constexpr uint32_t kMflrR12 = 0x7D8802A6u;
+  for (uint32_t page = scan_range.begin; page < scan_range.end;
+       page += 0x1000u) {
+    if (!NuiScanRangeReadable(memory, page, 0x1000u)) {
+      continue;
+    }
+    for (uint32_t page_offset = 0; page_offset < 0x1000u; page_offset += 4) {
+      const uint32_t address = page + page_offset;
+      uint32_t word = 0;
+      if (!NuiReadInstr(memory, address, &word) || word != kSignature[0]) {
+        continue;
+      }
+      bool matches = true;
+      for (size_t i = 1; i < std::size(kSignature); ++i) {
+        uint32_t next = 0;
+        if (!NuiReadInstr(memory,
+                          address + static_cast<uint32_t>(i * 4), &next) ||
+            next != kSignature[i]) {
+          matches = false;
+          break;
+        }
+      }
+      if (!matches) {
+        continue;
+      }
+      // Walk back to the entry; in the shipped lib the signature sits 0x5C
+      // bytes in, leave headroom for other builds.
+      for (uint32_t back = 4; back <= 0x100u; back += 4) {
+        uint32_t entry_word = 0;
+        if (!NuiReadInstr(memory, address - back, &entry_word)) {
+          break;
+        }
+        if (entry_word == kMflrR12) {
+          const uint32_t entry = address - back;
+          XELOGI(
+              "NUI NuipImageGetColorPixelCoordinatesFromDepthPixel found at "
+              "{:08X} (signature at {:08X})",
+              entry, address);
+          return entry;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
                               const NuiCodeRange& scan_range,
                               uint32_t* open_out, uint32_t* get_out,
@@ -1108,6 +1174,7 @@ void ResetNuiStaticInjectorState() {
   g_nui_image_stream_open_hook.store(0, std::memory_order_relaxed);
   g_nui_image_stream_get_next_frame_hook.store(0, std::memory_order_relaxed);
   g_nui_image_stream_release_frame_hook.store(0, std::memory_order_relaxed);
+  g_nui_image_color_coords_hook.store(0, std::memory_order_relaxed);
   g_nui_next_stream_slot.store(0, std::memory_order_relaxed);
   kernel::xam::ResetNuiGuestEventRegistrations();
   for (auto& handle : g_nui_stream_handles) {
@@ -1381,6 +1448,24 @@ void InstallNuiStaticSdkHooks(Emulator* emulator) {
                                  "frame-end event capture")) {
     g_nui_set_frame_end_event_hook.store(frame_end_event,
                                          std::memory_order_relaxed);
+  }
+
+  // The depth->colour registration every skeleton->colour projection funnels
+  // through. Without this hook the guest body errors out on never-loaded
+  // sensor-flash calibration and titles' face-follow crops land wrong.
+  const uint32_t color_coords =
+      FindNuiImageColorCoordsFunction(memory, scan_range);
+  if (!color_coords) {
+    XELOGW(
+        "NUI depth->colour registration: "
+        "NuipImageGetColorPixelCoordinatesFromDepthPixel signature not found");
+  } else if (PatchNuiSdkFunction(
+                 emulator, memory, color_coords,
+                 "NuipImageGetColorPixelCoordinatesFromDepthPixel",
+                 NuiImageColorCoordsTrampoline,
+                 "depth->colour registration")) {
+    g_nui_image_color_coords_hook.store(color_coords,
+                                        std::memory_order_relaxed);
   }
 
   // JD4 script-accessor observation via REPLACEMENT trampolines (NOT faulting
@@ -2577,6 +2662,75 @@ uint32_t HandleNuiImageStreamReleaseFrame(cpu::ppc::PPCContext* context) {
   return 0;
 }
 
+// nuiapi's internal NuipImageGetColorPixelCoordinatesFromDepthPixel. On
+// hardware it evaluates registration polynomials and a per-depth parallax
+// table loaded from the sensor's flash; under emulation that data never loads,
+// so the real body returns 0x80070015 ("registration not ready") on every call
+// and titles' skeleton->colour projections (Just Dance's face-follow
+// thumbnail among them) fall back to depth-space coordinates that land in the
+// wrong place. The sensor answering the emulator IS a physical Kinect v1, so
+// the PC SDK's identically-named export computes the identical mapping from
+// the real device's calibration.
+// Arguments, verified against the XDK sep13 lib and Just Dance 4's image:
+// r3 resolution (unused by the body), r4 optional NUI_IMAGE_VIEW_AREA*,
+// r5 depth x, r6 depth y, r7 packed depth (depth<<3|player),
+// r8/r9 out colour x/y.
+uint32_t HandleNuiImageColorCoords(cpu::ppc::PPCContext* context,
+                                   Memory* memory) {
+  if (!context || !memory) {
+    return 0x80070057u;
+  }
+  const uint32_t view_area = static_cast<uint32_t>(context->r[4]);
+  const int32_t depth_x = static_cast<int32_t>(context->r[5]);
+  const int32_t depth_y = static_cast<int32_t>(context->r[6]);
+  const uint16_t packed_depth = static_cast<uint16_t>(context->r[7]);
+  const uint32_t out_x = static_cast<uint32_t>(context->r[8]);
+  const uint32_t out_y = static_cast<uint32_t>(context->r[9]);
+  if (!out_x || !out_y) {
+    return 0x80070057u;
+  }
+  auto* px = memory->TranslateVirtual<uint8_t*>(out_x);
+  auto* py = memory->TranslateVirtual<uint8_t*>(out_y);
+  if (!px || !py) {
+    return 0x80070057u;
+  }
+
+  int32_t color_x = depth_x * 2;
+  int32_t color_y = depth_y * 2;
+  kernel::xam::MapNuiDepthPixelToColor(depth_x, depth_y, packed_depth,
+                                       &color_x, &color_y);
+
+  // Digital-zoom view area, replicated from the real body: mode 1 (2x) remaps
+  // the full-frame pixel into the zoomed view around the area's centre.
+  if (view_area) {
+    if (const auto* p =
+            memory->TranslateVirtual<const uint8_t*>(view_area)) {
+      const uint32_t zoom_mode = xe::load_and_swap<uint32_t>(p + 0);
+      if (zoom_mode == 1) {
+        const int32_t center_x =
+            static_cast<int32_t>(xe::load_and_swap<uint32_t>(p + 4));
+        const int32_t center_y =
+            static_cast<int32_t>(xe::load_and_swap<uint32_t>(p + 8));
+        color_x = 2 * (color_x - 160) - center_x;
+        color_y = 2 * (color_y - 120) - center_y;
+      }
+    }
+  }
+
+  xe::store_and_swap<uint32_t>(px, static_cast<uint32_t>(color_x));
+  xe::store_and_swap<uint32_t>(py, static_cast<uint32_t>(color_y));
+
+  static std::atomic<uint32_t> census{0};
+  const uint32_t n = census.fetch_add(1, std::memory_order_relaxed);
+  if (n < 4 || (n % 900) == 0) {
+    XELOGI(
+        "NUI depth->colour registration #{}: depth=({}, {}, {} mm) -> "
+        "colour=({}, {})",
+        n, depth_x, depth_y, packed_depth >> 3, color_x, color_y);
+  }
+  return 0;
+}
+
 void NuiSkeletonGetNextFrameTrampoline(cpu::ppc::PPCContext* context,
                                        kernel::KernelState* kernel_state) {
   context->r[3] = HandleNuiSkeletonGetNextFrame(
@@ -2979,6 +3133,12 @@ void NuiImageStreamGetNextFrameTrampoline(cpu::ppc::PPCContext* context,
 void NuiImageStreamReleaseFrameTrampoline(
     cpu::ppc::PPCContext* context, kernel::KernelState*) {
   context->r[3] = HandleNuiImageStreamReleaseFrame(context);
+}
+
+void NuiImageColorCoordsTrampoline(cpu::ppc::PPCContext* context,
+                                   kernel::KernelState* kernel_state) {
+  context->r[3] =
+      HandleNuiImageColorCoords(context, NuiKernelMemory(kernel_state));
 }
 
 }  // namespace
@@ -4352,6 +4512,18 @@ bool Emulator::ExceptionCallback(Exception* ex) {
         g_nui_image_stream_release_frame_hook.load(std::memory_order_relaxed);
     if (nui_hook_fault && image_release && guest_pc == image_release) {
       context->r[3] = HandleNuiImageStreamReleaseFrame(context);
+      if (return_to_guest_lr()) {
+        return true;
+      }
+      return resume_after_hook_entry();
+    }
+  }
+
+  {
+    const uint32_t color_coords =
+        g_nui_image_color_coords_hook.load(std::memory_order_relaxed);
+    if (nui_hook_fault && color_coords && guest_pc == color_coords) {
+      context->r[3] = HandleNuiImageColorCoords(context, memory);
       if (return_to_guest_lr()) {
         return true;
       }

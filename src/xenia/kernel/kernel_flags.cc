@@ -32,53 +32,11 @@ DEFINE_int32(xam_nui_skeleton_tracking_flags, 0,
              "Windows Kinect v1 SDK NuiSkeletonTrackingEnable flags. The "
              "default uses automatic tracking, matching the Xbox 360 NUI SDK.",
              "Kernel");
-DEFINE_bool(
-    xam_nui_color_crop_to_view, false,
-    "Crop the Kinect colour buffer to the head-following digital-zoom "
-    "view area inside Xenia (the SDK behaviour: titles that display the "
-    "colour feed as-is, like Just Dance's face-follow thumbnail, expect "
-    "the colour stream already cropped/zoomed onto the player's head). "
-    "Set false to hand the title the full uncropped colour frame for "
-    "titles that crop it themselves.",
-    "Kernel");
-DEFINE_int32(xam_nui_color_crop_zoom_percent, 150,
-             "Software zoom used for the Kinect colour face-follow crop. "
-             "100 keeps the full frame, 150 frames the whole head, and 200 "
-             "matches the Xbox NUI 2x digital zoom.",
-             "Kernel");
-DEFINE_bool(xam_nui_synthesize_head_for_facecam, false,
-            "Give Kinect titles a continuous head joint for the colour "
-            "face-follow thumbnail. Host skeletal tracking flickers between "
-            "fully-tracked and position-only, so most frames carry no joints "
-            "and titles (e.g. Just Dance) that centre the colour crop on the "
-            "HEAD joint stick on a fixed point. When set, position-only bodies "
-            "are presented as tracked with HEAD and SHOULDER_CENTER joints "
-            "inferred above the body centre (the title sizes the digital zoom "
-            "from the head<->shoulder span, so both are needed for it to "
-            "magnify); other joints stay NOT_TRACKED so dance scoring still "
-            "ignores them. Disable if it disturbs engagement or scoring.",
-            "Kernel");
-DEFINE_double(xam_nui_facecam_head_drop, 0.0,
-              "Slide the colour face-cam crop DOWN onto the face. Titles centre "
-              "the thumbnail on the HEAD joint, which sits at the top of the "
-              "head, so the face lands low with empty headroom above. This is "
-              "off by default because moving HEAD/SHOULDER_CENTER in real "
-              "tracked skeletons can perturb dance scoring; nonzero values are "
-              "only applied to synthesized position-only facecam continuity "
-              "bodies. 0 = off (raw scoring joints).",
-              "Kernel");
-DEFINE_int32(xam_nui_color_view_y_offset, 0,
-             "Vertical pixel bias for the Kinect colour face-follow crop. The "
-             "skeleton head joint projects to the top of the head, so the 2x "
-             "digital-zoom crop centres above the face; this shifts it down "
-             "(positive = down) to frame the face. Tune per camera height/tilt "
-             "(0 = centre exactly on the head joint).",
-             "Kernel");
-DEFINE_int32(
-    xam_nui_color_view_x_offset, 0,
-    "Horizontal pixel bias for the Kinect colour face-follow crop "
-    "(positive = right). Usually 0; tune if the framing is off-centre.",
-    "Kernel");
+// The colour face-follow workarounds (host-side crop, synthesized head
+// joints, head-drop nudging) were removed: the title's own crop now works
+// because the guest depth->colour registration function
+// (NuipImageGetColorPixelCoordinatesFromDepthPixel) is answered with the real
+// sensor's calibration instead of erroring on never-loaded camera flash data.
 DEFINE_bool(xam_nui_silhouette_segment, true,
             "Background-remove the 640x480 silhouette depth buffer: keep depth "
             "only where the Kinect marked a player (low 3 player-index bits "
