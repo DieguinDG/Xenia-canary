@@ -698,16 +698,27 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
     int32_t open_offset;
     int32_t get_offset;
     int32_t release_offset;
+    // Optional extra proof that `open` really is NuiImageStreamOpen: each word
+    // must appear somewhere in the candidate's body. Used by layouts added
+    // after the originals so a new offset triple can never false-match a title
+    // that would otherwise have been left alone.
+    const uint32_t* open_signature;
+    size_t open_signature_length;
   };
+  // NuiImageStreamOpen bounds its frame limit to 1..0x30 and its image type to
+  // < 9 (`cmplwi cr6, r6, 0x30` / `cmplwi cr6, r3, 9`). Both survive a rebuild
+  // of the surrounding function because they are argument checks on fixed
+  // registers, unlike the branch displacements around them.
+  static constexpr uint32_t kJd4OpenSignature[] = {0x2B060030u, 0x2B030009u};
   // Known Xbox 360 SDK nuiapi.lib layouts, anchored from the signature-matched
   // NuiSkeletonGetNextFrame entry. Every candidate is validated by the expected
   // PPC function entry before use, so this remains independent of title IDs and
   // absolute addresses.
   static constexpr NuiImageLayout kLayouts[] = {
-      {0x00010450, 0x0000F8B0, 0x0000FBD8},
-      {-0x00002680, -0x000032C0, -0x00002F98},
+      {0x00010450, 0x0000F8B0, 0x0000FBD8, nullptr, 0},
+      {-0x00002680, -0x000032C0, -0x00002F98, nullptr, 0},
       // Additional debug nuiapi.lib layout.
-      {0x00006BA0, 0x00005F60, 0x00006288},
+      {0x00006BA0, 0x00005F60, 0x00006288, nullptr, 0},
       // Dance Central 2 (373307D2) and any title on the same nuiapi.lib build.
       // Located by matching all three against the debug library, which the
       // symbol map names: the entries are instruction-for-instruction identical
@@ -715,14 +726,31 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
       // arguments distinctively (handle != 0, 0 < frame limit <= 0x30, image
       // type < 9), and both getter and release open with the same argument
       // shuffle and early E_INVALIDARG return.
-      {0x000048B8, 0x00003D28, 0x00004050},
+      {0x000048B8, 0x00003D28, 0x00004050, nullptr, 0},
       // Dance Central (545607D3). Same argument shapes on an older nuiapi.lib:
       // Open still bounds the frame limit to 1..0x30, but dispatches per image
       // type instead of range-checking it, and the getter/release frames are
       // 0x90/0x80 rather than 0xa0/0x80. Confirmed against the game's own call
       // site at 0x824C9874, which opens colour 640x480 and depth 320x240 with
       // the same six arguments this shim expects.
-      {-0x000013A8, -0x00002EA0, -0x00002B90},
+      {-0x000013A8, -0x00002EA0, -0x00002B90, nullptr, 0},
+      // Just Dance 4 (555308B5, TU2). Same nuiapi.lib build as the second entry
+      // above - open == get + 0xC40 and release == get + 0x328 there too - but
+      // the library is linked far ahead of NuiSkeletonGetNextFrame instead of
+      // behind it, so none of the existing triples reach it and JD4 logged
+      // "SDK layout not found" while its own driver happily called the real,
+      // unimplemented SDK. That mattered: JD4 opens five image streams at
+      // 0x8288CD0C..0x8288CFAC and its per-frame driver 0x8288CBB8 only sets
+      // NTL+0x6FC (its "camera frame arrived" flag) when
+      // NuiImageStreamGetNextFrame succeeds. With that flag clear the engine
+      // skips the per-player motion pass 0x826D1840, so every Kinect player
+      // record keeps the 1.0 the binder wrote at 0x826D13F0 instead of decaying
+      // it, the promotion 0x826D1C60 never sees it drop under 0.65, the record
+      // stays in state 1, KinectPlayerMapping refuses to give it a coach and
+      // Evaluator_KinectGesture skips every move - i.e. a fully tracked player
+      // that the game never scores.
+      {-0x00008640, -0x00009280, -0x00008F58, kJd4OpenSignature,
+       std::size(kJd4OpenSignature)},
   };
   for (const auto& layout : kLayouts) {
     const uint32_t open = skeleton_getter + layout.open_offset;
@@ -733,6 +761,17 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
         !NuiLooksLikeFunctionEntry(memory, open) ||
         !NuiLooksLikeFunctionEntry(memory, get) ||
         !NuiLooksLikeFunctionEntry(memory, release)) {
+      continue;
+    }
+    bool signature_ok = true;
+    for (size_t i = 0; i < layout.open_signature_length; ++i) {
+      if (!NuiFunctionContainsSequence(memory, open,
+                                       &layout.open_signature[i], 1)) {
+        signature_ok = false;
+        break;
+      }
+    }
+    if (!signature_ok) {
       continue;
     }
     *open_out = open;
@@ -1810,6 +1849,19 @@ void Jd4TraceBinding(Memory* memory) {
   // is scored - hangs off that one field. It is written at 0x826D12C4 inside
   // fn 0x826D10E8. Dump it: if every entry is -1, nothing is bound and that is
   // exactly why nothing scores.
+  //
+  // `state` (+0x64) is the one that decides whether the player ever dances.
+  // The binder (0x826D13CC) creates a record in state 1; the promotion pass
+  // 0x826D1C60 lifts it to 2, but only once the record's "settle" float at
+  // -0x2C has fallen under 0.65. That float is written to 1.0 exactly once, at
+  // bind time, and is decayed x0.9 (floor 0.004) only by the per-player motion
+  // pass 0x826D1840 - which the driver at 0x8283FD40 runs only while
+  // NTL+0x6FC says a camera image frame arrived. Nothing downstream moves
+  // while the record is stuck in state 1: KinectPlayerMapping's assignment
+  // loop (0x8826B45C) explicitly skips state==1 players, so no coach is filled
+  // and Evaluator_KinectGesture scores nothing. Print the float next to the
+  // state so "is the image-stream feed reaching the engine?" is answerable
+  // from one line.
   StringBuffer bindings;
   uint32_t bound_players = 0;
   for (uint32_t i = 0; i < 6; ++i) {
@@ -1817,12 +1869,16 @@ void Jd4TraceBinding(Memory* memory) {
     const uint32_t skeleton = read32(record + 0x00u);
     const uint32_t field4 = read32(record + 0x04u);
     const uint32_t state = read32(record + 0x64u);
+    const uint32_t settle_bits = read32(record - 0x2Cu);
+    float settle = 0.0f;
+    std::memcpy(&settle, &settle_bits, sizeof(settle));
     if (skeleton != 0xFFFFFFFFu) {
       ++bound_players;
     }
-    bindings.AppendFormat("k{}={}/{}/{} ", i, static_cast<int32_t>(skeleton),
+    bindings.AppendFormat("k{}={}/{}/state{}/settle{:.3f} ", i,
+                          static_cast<int32_t>(skeleton),
                           static_cast<int32_t>(field4),
-                          static_cast<int32_t>(state));
+                          static_cast<int32_t>(state), settle);
   }
 
   // Does the title itself ever start a move evaluation? Evaluator_KinectGesture
@@ -2768,7 +2824,11 @@ void Jd4DancerToPlayerTrampoline(cpu::ppc::PPCContext* context,
     // visible rather than inferred.
     StringBuffer coaches;
     if (memory && array) {
-      for (uint32_t i = 0; i < 6; ++i) {
+      // Exactly FOUR entries: KinectPlayerMapping's own sweep over this array
+      // (0x8826B0EC) runs `for (off = 0; off < 0x40; off += 0x10)`. Reading six
+      // used to spill into the neighbouring allocation, where a stale Kinect
+      // tracking id read as a bogus "coach 4" assignment.
+      for (uint32_t i = 0; i < 4; ++i) {
         uint32_t skel = 0xFFFFFFFFu, player = 0xFFFFFFFFu;
         if (const auto* p = memory->TranslateVirtual<const uint8_t*>(
                 array + i * 0x10u)) {
