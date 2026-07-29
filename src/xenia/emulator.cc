@@ -4794,6 +4794,16 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
                      std::string("\\Cache1")};
   auto null_device =
       std::make_unique<vfs::NullDevice>("\\Device\\Harddisk0", null_paths);
+  // Give the raw partitions a persistent backing store. The XAPI cache
+  // filesystem statically linked into retail titles (CacheFileSystemFormat /
+  // CacheFileSystemReady) formats \Cache0/\Cache1 with raw sector I/O and
+  // validates its own structures by reading them back; with writes discarded
+  // that validation always failed with STATUS_UNRECOGNIZED_VOLUME and titles
+  // reported "no storage" for cache-backed features (Just Dance's Autodance
+  // video buffer among them). Sparse-ish images (they only grow to the
+  // high-water mark of what a title writes) under the cache root keep the
+  // data across sessions.
+  null_device->SetBackingRoot(cache_root_ / "harddisk0");
   if (null_device->Initialize()) {
     file_system_->RegisterDevice(std::move(null_device));
   }

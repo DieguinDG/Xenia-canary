@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/draw_util.h"
 
+#include <atomic>
+
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -939,11 +941,25 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
 
   if (rb_copy_control.copy_command != xenos::CopyCommand::kRaw &&
       rb_copy_control.copy_command != xenos::CopyCommand::kConvert) {
-    XELOGE(
-        "Unsupported resolve copy command {}. Report the game to Xenia "
-        "developers",
-        uint32_t(rb_copy_control.copy_command));
-    assert_always();
+    // Rate-limited spec dump: Just Dance 4's Autodance feed writer issues
+    // kConstantOne resolves eight times per recorded frame; the register
+    // values are what an implementation needs.
+    static std::atomic<uint32_t> unsupported_count{0};
+    const uint32_t n =
+        unsupported_count.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4 || (n % 4096) == 0) {
+      XELOGE(
+          "Unsupported resolve copy command {} (#{}): dest_base={:08X} "
+          "dest_pitch={} dest_height={} dest_info={:08X} clear_color={:08X} "
+          "depth_clear={:08X}. Report the game to Xenia developers",
+          uint32_t(rb_copy_control.copy_command), n,
+          regs[XE_GPU_REG_RB_COPY_DEST_BASE],
+          regs.Get<reg::RB_COPY_DEST_PITCH>().copy_dest_pitch,
+          regs.Get<reg::RB_COPY_DEST_PITCH>().copy_dest_height,
+          regs[XE_GPU_REG_RB_COPY_DEST_INFO],
+          regs[XE_GPU_REG_RB_COLOR_CLEAR],
+          regs[XE_GPU_REG_RB_DEPTH_CLEAR]);
+    }
     return false;
   }
 
@@ -952,8 +968,17 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
   // D3D9 HACK: Vertices to use are always in vf0, and are written by the CPU.
   xenos::xe_gpu_vertex_fetch_t fetch = regs.GetVertexFetch(0);
   if (fetch.type != xenos::FetchConstantType::kVertex || fetch.size != 3 * 2) {
-    XELOGE("Unsupported resolve vertex buffer format");
-    assert_always();
+    // Rate-limited spec dump (Just Dance 4's Autodance feed resolve trips
+    // this once per recorded frame - the actual type/size/address are what an
+    // implementation needs).
+    static std::atomic<uint32_t> bad_vfetch_count{0};
+    const uint32_t n = bad_vfetch_count.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4 || (n % 2048) == 0) {
+      XELOGE(
+          "Unsupported resolve vertex buffer format (#{}): type={} size={} "
+          "address={:08X}",
+          n, uint32_t(fetch.type), fetch.size, fetch.address);
+    }
     return false;
   }
   trace_writer.WriteMemoryRead(fetch.address * sizeof(uint32_t),

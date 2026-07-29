@@ -355,10 +355,27 @@ dword_result_t NtQueryVolumeInformationFile_entry(
     case XFileFsSizeInformation: {
       auto device = file->device();
       auto info = info_ptr.as<X_FILE_FS_SIZE_INFORMATION*>();
-      info->total_allocation_units = device->total_allocation_units();
-      info->available_allocation_units = device->available_allocation_units();
-      info->sectors_per_allocation_unit = device->sectors_per_allocation_unit();
-      info->bytes_per_sector = device->bytes_per_sector();
+      // A device may answer per entry - the raw HDD cache partitions report
+      // the geometry of whatever filesystem the title itself formatted onto
+      // them (XMountUtilityDrive validates the cluster size it requested
+      // against exactly this query and declares the volume unrecognized on a
+      // mismatch). Whole-device constants otherwise.
+      vfs::Device::VolumeSizeInfo volume_size;
+      if (device->QuerySizeInfoForEntry(file->entry(), &volume_size)) {
+        info->total_allocation_units = volume_size.total_allocation_units;
+        info->available_allocation_units =
+            volume_size.available_allocation_units;
+        info->sectors_per_allocation_unit =
+            volume_size.sectors_per_allocation_unit;
+        info->bytes_per_sector = volume_size.bytes_per_sector;
+      } else {
+        info->total_allocation_units = device->total_allocation_units();
+        info->available_allocation_units =
+            device->available_allocation_units();
+        info->sectors_per_allocation_unit =
+            device->sectors_per_allocation_unit();
+        info->bytes_per_sector = device->bytes_per_sector();
+      }
       // TODO(gibbed): sanity check, XCTD userland code seems to require this.
       assert_true(info->bytes_per_sector == 0x200);
       out_length = sizeof(*info);

@@ -9,6 +9,7 @@
 
 #include "xenia/vfs/devices/null_file.h"
 
+#include "xenia/vfs/devices/null_device.h"
 #include "xenia/vfs/devices/null_entry.h"
 
 namespace xe {
@@ -27,6 +28,18 @@ X_STATUS NullFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
     return X_STATUS_ACCESS_DENIED;
   }
 
+  // With a backing image the raw partition behaves like a real disk: what the
+  // title wrote (e.g. the XAPI cache filesystem it formats onto
+  // \Device\Harddisk0\Cache*) reads back intact instead of as zeros.
+  auto* device = static_cast<NullDevice*>(entry_->device());
+  if (device && device->has_backing()) {
+    device->BackingRead(entry_->path(), byte_offset, buffer.data(),
+                        buffer.size());
+  }
+  if (out_bytes_read) {
+    *out_bytes_read = buffer.size();
+  }
+
   return X_STATUS_SUCCESS;
 }
 
@@ -35,6 +48,15 @@ X_STATUS NullFile::WriteSync(std::span<const uint8_t> buffer,
   if (!(file_access_ &
         (FileAccess::kFileWriteData | FileAccess::kFileAppendData))) {
     return X_STATUS_ACCESS_DENIED;
+  }
+
+  auto* device = static_cast<NullDevice*>(entry_->device());
+  if (device && device->has_backing()) {
+    device->BackingWrite(entry_->path(), byte_offset, buffer.data(),
+                         buffer.size());
+  }
+  if (out_bytes_written) {
+    *out_bytes_written = buffer.size();
   }
 
   return X_STATUS_SUCCESS;

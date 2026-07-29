@@ -10,8 +10,13 @@
 #ifndef XENIA_VFS_DEVICES_NULL_DEVICE_H_
 #define XENIA_VFS_DEVICES_NULL_DEVICE_H_
 
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 
+#include "xenia/base/filesystem.h"
 #include "xenia/vfs/device.h"
 
 namespace xe {
@@ -50,10 +55,50 @@ class NullDevice : public Device {
   // STFC requires <= 0x1000
   uint32_t bytes_per_sector() const override { return 0x200; }
 
+  // Persist raw reads/writes to per-path image files under `root`. Without a
+  // backing root this device swallows writes and returns zeroed reads - which
+  // is fatal for the XAPI cache filesystem (CacheFileSystemFormat /
+  // CacheFileSystemReady in xapilib) every retail title carries: it formats
+  // the raw cache partition, reads its own structures back to validate them,
+  // gets zeros, and reports STATUS_UNRECOGNIZED_VOLUME (0xC000014F) - the
+  // in-game "no storage available" for Autodance/video features. With a
+  // backing store the title's own filesystem code just works.
+  void SetBackingRoot(const std::filesystem::path& root) {
+    backing_root_ = root;
+  }
+  bool has_backing() const { return !backing_root_.empty(); }
+
+  // Both zero-extend reads past the image's current end (an unwritten disk
+  // reads as zeros) and grow the image on writes. Thread-safe.
+  bool BackingRead(const std::string& key, size_t offset, void* buffer,
+                   size_t length);
+  bool BackingWrite(const std::string& key, size_t offset, const void* buffer,
+                    size_t length);
+
+  // Report the geometry of whatever filesystem the title itself put on this
+  // partition - which is what a mounted volume on real hardware reports.
+  // XMountUtilityDrive (xapilib) formats the cache partition as FATX with the
+  // cluster size the TITLE chose, then validates via
+  // XapiValidateDiskPartitionEx that FsSizeInformation's
+  // sectors_per_allocation_unit * bytes_per_sector equals that cluster size,
+  // and declares STATUS_UNRECOGNIZED_VOLUME on mismatch. With the fixed
+  // whole-device constants (0x80 * 0x200 = 64 KiB) a title formatting 4 KiB
+  // clusters (Just Dance 4 does: XTAF header, sectors_per_cluster 8) could
+  // never mount its own freshly formatted volume. Parses the XTAF header from
+  // the backing image; falls back to the constants when there is none.
+  bool QuerySizeInfoForEntry(const Entry* entry,
+                             VolumeSizeInfo* out_info) override;
+
  private:
+  xe::filesystem::FileHandle* GetBackingFile(const std::string& key);
+
   std::string name_;
   std::unique_ptr<Entry> root_entry_;
   std::vector<std::string> null_paths_;
+  std::filesystem::path backing_root_;
+  std::mutex backing_mutex_;
+  std::map<std::string, std::unique_ptr<xe::filesystem::FileHandle>>
+      backing_files_;
 };
 
 }  // namespace vfs

@@ -42,6 +42,20 @@ class Device {
   virtual uint32_t sectors_per_allocation_unit() const = 0;
   virtual uint32_t bytes_per_sector() const = 0;
 
+  // Per-entry volume geometry, for devices whose volumes differ per path or
+  // change at runtime (a raw partition a title has just formatted). Returns
+  // false to fall back to the whole-device constants above.
+  struct VolumeSizeInfo {
+    uint64_t total_allocation_units;
+    uint64_t available_allocation_units;
+    uint32_t sectors_per_allocation_unit;
+    uint32_t bytes_per_sector;
+  };
+  virtual bool QuerySizeInfoForEntry(const Entry* entry,
+                                     VolumeSizeInfo* out_info) {
+    return false;
+  }
+
  protected:
   xe::global_critical_region global_critical_region_;
   std::string mount_path_;

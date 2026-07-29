@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/texture_cache.h"
 
+#include <atomic>
+
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
@@ -915,10 +917,22 @@ void TextureCache::BindingInfoFromFetchConstant(
     bool is_invalid_1d = false;
     // TODO(Triang3l): Support long 1D textures.
     if (width_minus_1 >= xenos::kTexture2DCubeMaxWidthHeight) {
-      XELOGE(
-          "1D texture is too wide ({}) - ignoring! Report the game to Xenia "
-          "developers",
-          width_minus_1 + 1);
+      // Rate-limited spec dump: Just Dance 4's Autodance feed writer binds
+      // its camera/video byte buffers as long linear 1D textures nine times
+      // per recorded frame; the full fetch constant is what an emulation of
+      // long 1D textures needs to be designed against.
+      static std::atomic<uint32_t> long_1d_count{0};
+      const uint32_t n = long_1d_count.fetch_add(1, std::memory_order_relaxed);
+      if (n < 4 || (n % 8192) == 0) {
+        XELOGE(
+            "1D texture is too wide ({}) (#{}) - ignoring! fetch={:08X} "
+            "{:08X} {:08X} {:08X} {:08X} {:08X} (base_page={:X} format={} "
+            "endian={} pitch={}). Report the game to Xenia developers",
+            width_minus_1 + 1, n, fetch.dword_0, fetch.dword_1, fetch.dword_2,
+            fetch.dword_3, fetch.dword_4, fetch.dword_5, base_page,
+            uint32_t(fetch.format), uint32_t(fetch.endianness),
+            fetch.pitch << 5);
+      }
       is_invalid_1d = true;
     }
     assert_false(fetch.tiled);
