@@ -121,8 +121,20 @@ char* HostExceptionReport::ChompNewlines(char* s) {
   return s;
 }
 void HostExceptionReport::AddString(const char* s) {
+  if (!s) {
+    s = "(null)";
+  }
+  // Truncate instead of running off the end of the buffer and into the fields
+  // that describe the crash being reported.
+  const size_t capacity = sizeof(Report_Scratchbuffer) - 1;
+  if (Report_Scratchpos >= capacity) {
+    return;
+  }
   size_t ln = strlen(s);
-
+  const size_t room = capacity - Report_Scratchpos;
+  if (ln > room) {
+    ln = room;
+  }
   for (size_t i = 0; i < ln; ++i) {
     Report_Scratchbuffer[i + Report_Scratchpos] = s[i];
   }
@@ -146,14 +158,18 @@ const char* HostExceptionReport::GetFormattedAddress(uintptr_t address) {
       // get the module filename, then chomp off all but the actual file name
       // (full path is obtained)
       char tmp_module_name[MAX_PATH + 1];
+      tmp_module_name[0] = '\0';
       GetModuleFileNameA(hmod_for, tmp_module_name, sizeof(tmp_module_name));
 
       size_t search_back = strlen(tmp_module_name);
-      // hunt backwards for the last sep
-      while (tmp_module_name[--search_back] != '\\');
+      // hunt backwards for the last sep, stopping at the start of the string:
+      // GetModuleFileNameA can fail and leave nothing to hunt through.
+      while (search_back && tmp_module_name[search_back - 1] != '\\') {
+        --search_back;
+      }
 
       // MessageBoxA(nullptr, tmp_module_name, "ffds", MB_OK);
-      sprintf_s(current_buffer, "%s+%llX", tmp_module_name + search_back + 1,
+      sprintf_s(current_buffer, "%s+%llX", tmp_module_name + search_back,
                 address - reinterpret_cast<uintptr_t>(hmod_for));
 
     } else {
@@ -163,13 +179,26 @@ const char* HostExceptionReport::GetFormattedAddress(uintptr_t address) {
   return current_buffer;
 }
 using ExceptionInfoCategoryHandler = bool (*)(HostExceptionReport* report);
+// Never returns null: the English MUI resources FormatMessage is asked for
+// first are not installed on every Windows, and the null it returns then used
+// to fault the reporter itself further down, replacing the crash it was called
+// to describe with "<Nested Exception Encountered>". The buffer is writable
+// because callers run it through ChompNewlines.
 static char* Ntstatus_msg(NTSTATUS status) {
-  char* statusmsg = nullptr;
-  FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_HMODULE |
-                     FORMAT_MESSAGE_IGNORE_INSERTS,
-                 GetModuleHandleA("ntdll.dll"), status, XENIA_ERROR_LANGUAGE,
-                 (LPSTR)&statusmsg, 0, NULL);
-  return statusmsg;
+  const DWORD languages[] = {DWORD(XENIA_ERROR_LANGUAGE), DWORD(0)};
+  for (DWORD language : languages) {
+    char* statusmsg = nullptr;
+    if (FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                           FORMAT_MESSAGE_FROM_HMODULE |
+                           FORMAT_MESSAGE_IGNORE_INSERTS,
+                       GetModuleHandleA("ntdll.dll"), status, language,
+                       (LPSTR)&statusmsg, 0, NULL) &&
+        statusmsg) {
+      return statusmsg;
+    }
+  }
+  static char no_description[] = "no description available";
+  return no_description;
 }
 static bool exception_pointers_handler(HostExceptionReport* report) {
   PVOID exception_addr =

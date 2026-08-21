@@ -37,6 +37,17 @@
 
 DEFINE_path(target_trace_file, "", "Specifies the trace file to load.", "GPU");
 DEFINE_path(trace_dump_path, "", "Output path for dumped files.", "GPU");
+DEFINE_string(trace_dump_memory_ranges, "",
+              "Comma-separated addr:length hex pairs of guest physical memory "
+              "to dump to .bin files after playback (diagnostic).",
+              "GPU");
+DECLARE_bool(offscreen_presenter);
+
+DEFINE_int32(trace_dump_playback_passes, 1,
+             "Number of times to play the frame back. Passes after the first "
+             "keep all caches, reproducing steady-state behavior of a running "
+             "title (diagnostic).",
+             "GPU");
 
 namespace xe {
 namespace gpu {
@@ -100,6 +111,8 @@ int TraceDump::Main(const std::vector<std::string>& args) {
 }
 
 bool TraceDump::Setup() {
+  // No window here, but the guest output still has to be captured to a PNG.
+  cvars::offscreen_presenter = true;
   // Create the emulator but don't initialize so we can setup the window.
   emulator_ = std::make_unique<Emulator>("", "", "", "");
   X_STATUS result = emulator_->Setup(
@@ -131,7 +144,48 @@ int TraceDump::Run() {
   player_->SeekCommand(
       static_cast<int>(player_->current_frame()->commands.size() - 1));
   player_->WaitOnPlayback();
+  for (int32_t pass = 1; pass < cvars::trace_dump_playback_passes; ++pass) {
+    XELOGI("=== Playback pass {} (caches kept) ===", pass + 1);
+    player_->ReplayCurrentFrame(false);
+    player_->WaitOnPlayback();
+  }
   EndHostCapture();
+
+  // Diagnostic: dump requested guest physical memory ranges after playback.
+  if (!cvars::trace_dump_memory_ranges.empty()) {
+    std::string ranges = cvars::trace_dump_memory_ranges;
+    size_t pos = 0;
+    while (pos < ranges.size()) {
+      size_t comma = ranges.find(',', pos);
+      if (comma == std::string::npos) {
+        comma = ranges.size();
+      }
+      std::string entry = ranges.substr(pos, comma - pos);
+      pos = comma + 1;
+      size_t colon = entry.find(':');
+      if (colon == std::string::npos) {
+        continue;
+      }
+      uint32_t address = uint32_t(strtoul(entry.substr(0, colon).c_str(),
+                                          nullptr, 16));
+      uint32_t length = uint32_t(strtoul(entry.substr(colon + 1).c_str(),
+                                         nullptr, 16));
+      if (!length) {
+        continue;
+      }
+      const uint8_t* guest_data =
+          emulator_->memory()->TranslatePhysical<const uint8_t*>(address);
+      auto bin_path = base_output_path_;
+      bin_path += fmt::format("_{:08X}.bin", address);
+      auto bin_file = filesystem::OpenFile(bin_path, "wb");
+      if (bin_file) {
+        fwrite(guest_data, 1, length, bin_file);
+        fclose(bin_file);
+        XELOGI("Dumped guest memory {:08X}..{:08X} to {}", address,
+               address + length, xe::path_to_utf8(bin_path));
+      }
+    }
+  }
 
   // Capture.
   int result = 0;

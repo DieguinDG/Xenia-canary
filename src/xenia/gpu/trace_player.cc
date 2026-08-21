@@ -79,6 +79,16 @@ void TracePlayer::SeekCommand(int target_command) {
   }
 }
 
+void TracePlayer::ReplayCurrentFrame(bool clear_caches) {
+  auto frame = current_frame();
+  if (!frame) {
+    return;
+  }
+  assert_true(frame->start_ptr <= frame->end_ptr);
+  PlayTrace(frame->start_ptr, frame->end_ptr - frame->start_ptr,
+            TracePlaybackMode::kBreakOnSwap, clear_caches);
+}
+
 void TracePlayer::WaitOnPlayback() {
   xe::threading::Wait(playback_event_.get(), true);
 }

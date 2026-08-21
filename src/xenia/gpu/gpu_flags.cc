@@ -13,11 +13,6 @@ DEFINE_path(trace_gpu_prefix, "scratch/gpu/",
             "Prefix path for GPU trace files.", "GPU");
 DEFINE_bool(trace_gpu_stream, false, "Trace all GPU packets.", "GPU");
 
-DEFINE_path(
-    dump_shaders, "",
-    "For shader debugging, path to dump GPU shaders to as they are compiled.",
-    "GPU");
-
 DEFINE_bool(vsync, true, "Enable VSYNC.", "GPU");
 
 DEFINE_uint64(framerate_limit, 0,

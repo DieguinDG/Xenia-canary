@@ -17,13 +17,19 @@
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/trace_protocol.h"
 
-// only enable trace writer in debug builds, measured hit from the trace
-// function calls (even if they just immediately return) is 0.40-0.60% cpu time
-// total. with inlining they just bloat the caller and negatively impact
-// register allocation for the caller
-#ifdef NDEBUG
-#define XE_ENABLE_TRACE_WRITER_INSTRUMENTATION 0
-#else
+// Measured hit from the trace function calls (even if they just immediately
+// return) is 0.40-0.60% cpu time total. With inlining they just bloat the
+// caller and negatively impact register allocation for the caller.
+//
+// Kept on in release builds anyway: this is the only way to capture a frame
+// for offline analysis, and the titles worked on here (Kinect ones) cannot be
+// investigated in a debug build at all - debug starves the NUI skeleton poller
+// hard enough to change the behaviour being investigated. Without this, F4 /
+// GPU > Trace Frame silently arms a trace that nothing ever writes, and every
+// later press just logs "Frame trace already pending; ignoring".
+//
+// Define it to 0 on the command line to get the old release behaviour back.
+#ifndef XE_ENABLE_TRACE_WRITER_INSTRUMENTATION
 #define XE_ENABLE_TRACE_WRITER_INSTRUMENTATION 1
 #endif
 

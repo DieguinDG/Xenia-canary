@@ -11,11 +11,8 @@
 
 #include <cstring>
 
-#include "third_party/fmt/include/fmt/format.h"
-#include "xenia/base/filesystem.h"
 #include "xenia/base/math.h"
 #include "xenia/base/memory.h"
-#include "xenia/base/string.h"
 #include "xenia/gpu/ucode.h"
 
 namespace xe {
@@ -50,52 +47,6 @@ std::string Shader::Translation::GetTranslatedBinaryString() const {
   return result;
 }
 
-std::pair<std::filesystem::path, std::filesystem::path>
-Shader::Translation::Dump(const std::filesystem::path& base_path,
-                          const char* path_prefix) const {
-  if (!is_valid()) {
-    return std::make_pair(std::filesystem::path(), std::filesystem::path());
-  }
-
-  std::filesystem::path path = base_path;
-  // Ensure target path exists.
-  std::filesystem::path target_path = base_path;
-  if (!target_path.empty()) {
-    target_path = std::filesystem::absolute(target_path);
-    std::filesystem::create_directories(target_path);
-  }
-
-  const char* type_extension =
-      shader().type() == xenos::ShaderType::kVertex ? "vert" : "frag";
-
-  std::filesystem::path binary_path =
-      target_path / fmt::format("shader_{:016X}_{:016X}.{}.bin.{}",
-                                shader().ucode_data_hash(), modification(),
-                                path_prefix, type_extension);
-  FILE* binary_file = filesystem::OpenFile(binary_path, "wb");
-  if (binary_file) {
-    fwrite(translated_binary_.data(), sizeof(*translated_binary_.data()),
-           translated_binary_.size(), binary_file);
-    fclose(binary_file);
-  }
-
-  std::filesystem::path disasm_path;
-  if (!host_disassembly_.empty()) {
-    disasm_path =
-        target_path / fmt::format("shader_{:016X}_{:016X}.{}.{}",
-                                  shader().ucode_data_hash(), modification(),
-                                  path_prefix, type_extension);
-    FILE* disasm_file = filesystem::OpenFile(disasm_path, "w");
-    if (disasm_file) {
-      fwrite(host_disassembly_.data(), sizeof(*host_disassembly_.data()),
-             host_disassembly_.size(), disasm_file);
-      fclose(disasm_file);
-    }
-  }
-
-  return std::make_pair(std::move(binary_path), std::move(disasm_path));
-}
-
 Shader::Translation* Shader::GetOrCreateTranslation(uint64_t modification,
                                                     bool* is_new) {
   auto it = translations_.find(modification);
@@ -120,43 +71,6 @@ void Shader::DestroyTranslation(uint64_t modification) {
   }
   delete it->second;
   translations_.erase(it);
-}
-
-std::pair<std::filesystem::path, std::filesystem::path> Shader::DumpUcode(
-    const std::filesystem::path& base_path) const {
-  // Ensure target path exists.
-  std::filesystem::path target_path = base_path;
-  if (!target_path.empty()) {
-    target_path = std::filesystem::absolute(target_path);
-    std::filesystem::create_directories(target_path);
-  }
-
-  const char* type_extension =
-      type() == xenos::ShaderType::kVertex ? "vert" : "frag";
-
-  std::filesystem::path binary_path =
-      target_path / fmt::format("shader_{:016X}.ucode.bin.{}",
-                                ucode_data_hash(), type_extension);
-  FILE* binary_file = filesystem::OpenFile(binary_path, "wb");
-  if (binary_file) {
-    fwrite(ucode_data().data(), sizeof(*ucode_data().data()),
-           ucode_data().size(), binary_file);
-    fclose(binary_file);
-  }
-
-  std::filesystem::path disasm_path;
-  if (is_ucode_analyzed()) {
-    disasm_path = target_path / fmt::format("shader_{:016X}.ucode.{}",
-                                            ucode_data_hash(), type_extension);
-    FILE* disasm_file = filesystem::OpenFile(disasm_path, "w");
-    if (disasm_file) {
-      fwrite(ucode_disassembly().data(), sizeof(*ucode_disassembly().data()),
-             ucode_disassembly().size(), disasm_file);
-      fclose(disasm_file);
-    }
-  }
-
-  return std::make_pair(std::move(binary_path), std::move(disasm_path));
 }
 
 Shader::Translation* Shader::CreateTranslationInstance(uint64_t modification) {

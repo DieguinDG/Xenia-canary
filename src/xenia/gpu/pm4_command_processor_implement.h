@@ -1147,10 +1147,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3Draw(
           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode,
                                      vgt_draw_initiator.prim_type));
       if (!draw_succeeded) {
-        XELOGE("{}({}, {}, {}): Failed in backend", opcode_name,
+        XELOGE("{}({}, {}, {}): Failed in backend (edram_mode={})", opcode_name,
                vgt_draw_initiator.num_indices,
                uint32_t(vgt_draw_initiator.prim_type),
-               uint32_t(vgt_draw_initiator.source_select));
+               uint32_t(vgt_draw_initiator.source_select),
+               uint32_t(register_file_->Get<reg::RB_MODECONTROL>().edram_mode));
       }
     }
   }
@@ -1477,7 +1478,11 @@ void COMMAND_PROCESSOR::ExecutePacket(uint32_t ptr, uint32_t count) {
   reader_.set_write_offset(count * sizeof(uint32_t));
 
   do {
-    if (!COMMAND_PROCESSOR::ExecutePacket()) {
+    // Virtual dispatch on purpose: this entry point is only used by the trace
+    // player, which holds a base CommandProcessor pointer. A qualified call
+    // here would run the BASE interpreter, whose IssueDraw/IssueCopy are
+    // stubs that fail every draw during trace playback.
+    if (!this->ExecutePacket()) {
       XELOGE("**** ExecutePacket: Failed to execute packet.");
       assert_always();
       break;

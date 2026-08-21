@@ -9,6 +9,7 @@
 
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
 
+#include <atomic>
 #include <cstring>
 
 #include "xenia/base/assert.h"
@@ -457,11 +458,21 @@ bool VulkanSharedMemory::UploadRanges(
           backed = true;
         }
         if (!backed) {
-          XELOGE(
-              "Vulkan shared memory: Invalid upload range {:08X} length {:08X}",
-              upload_range_start, upload_range_length);
-          successful = false;
-          break;
+          // Same reasoning as the Direct3D 12 path: aborting takes down every
+          // other range queued with this one, so an unrelated stray fetch can
+          // blank a texture the draw actually needs. Skip only this range -
+          // copying from it is not an option either, since a released range is
+          // host-protected kNoAccess and would fault the host process.
+          static std::atomic<uint32_t> invalid_range_count{0};
+          uint32_t invalid_n =
+              invalid_range_count.fetch_add(1, std::memory_order_relaxed);
+          if (invalid_n < 16 || (invalid_n & 511) == 0) {
+            XELOGE(
+                "Vulkan shared memory: Invalid upload range {:08X} length "
+                "{:08X} (skipped, other ranges still uploaded)",
+                range_start_addr, length_bytes);
+          }
+          continue;
         }
       }
     }

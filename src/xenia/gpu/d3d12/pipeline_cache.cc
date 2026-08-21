@@ -1071,7 +1071,7 @@ bool PipelineCache::TranslateAnalyzedShader(
     shader.SetSamplerBindingLayoutUserUID(sampler_binding_layout_uid);
   }
 
-  // Disassemble the shader for dumping.
+  // Disassemble the shader.
   const ui::d3d12::D3D12Provider& provider =
       command_processor_.GetD3D12Provider();
   if (cvars::d3d12_dxbc_disasm_dxilconv) {
@@ -1079,16 +1079,6 @@ bool PipelineCache::TranslateAnalyzedShader(
                                        dxbc_converter, dxc_utils, dxc_compiler);
   } else {
     translation.DisassembleDxbcAndDxil(provider, cvars::d3d12_dxbc_disasm);
-  }
-
-  // Dump shader files if desired.
-  if (!cvars::dump_shaders.empty()) {
-    bool edram_rov_used = render_target_cache_.GetPath() ==
-                          RenderTargetCache::Path::kPixelShaderInterlock;
-    translation.Dump(cvars::dump_shaders,
-                     (shader.type() == xenos::ShaderType::kPixel)
-                         ? (edram_rov_used ? "d3d12_rov" : "d3d12_rtv")
-                         : "d3d12");
   }
 
   return translation.is_valid();
@@ -3167,22 +3157,58 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
           rt.dest_blend_alpha != PipelineBlendFactor::kZero ||
           rt.blend_op_alpha != xenos::BlendOp::kAdd) {
         blend_desc.BlendEnable = true;
+        // The Xbox 360 applies the source and destination factors before the
+        // MIN/MAX combine function; Direct3D 12 ignores them entirely. Where
+        // one of the factors is ZERO the operation collapses to something
+        // fixed-function blending can express exactly, because every operand
+        // of a normalized render target is non-negative:
+        //   MAX(src * S, dst * 0) == src * S
+        //   MAX(src * 0, dst * D) == dst * D
+        //   MIN(anything, 0)      == 0
+        // Both are rewritten to ADD, which does honor the factors. Dance
+        // Central needs the second form: its UI carves the glow mask down
+        // with alpha MAX(src * ZERO, dst * SRC_ALPHA), and treating that as
+        // MAX(src, dst) instead makes the mask grow to 1 across the whole
+        // screen, so the bloom pass smears every panel into a white blob.
+        auto set_min_max_blend = [](xenos::BlendOp op, D3D12_BLEND& src_factor,
+                                    D3D12_BLEND& dest_factor,
+                                    D3D12_BLEND_OP& op_out) {
+          bool is_max = op == xenos::BlendOp::kMax;
+          if (src_factor == D3D12_BLEND_ZERO) {
+            op_out = D3D12_BLEND_OP_ADD;
+            if (!is_max) {
+              dest_factor = D3D12_BLEND_ZERO;
+            }
+            return;
+          }
+          if (dest_factor == D3D12_BLEND_ZERO) {
+            op_out = D3D12_BLEND_OP_ADD;
+            if (!is_max) {
+              src_factor = D3D12_BLEND_ZERO;
+            }
+            return;
+          }
+          // Not expressible - fall back to the factor-less MIN/MAX.
+          src_factor = D3D12_BLEND_ONE;
+          dest_factor = D3D12_BLEND_ONE;
+        };
         blend_desc.BlendOp = kBlendOpMap[uint32_t(rt.blend_op)];
+        blend_desc.BlendOpAlpha = kBlendOpMap[uint32_t(rt.blend_op_alpha)];
+        blend_desc.SrcBlend = kBlendFactorMap[uint32_t(rt.src_blend)];
+        blend_desc.DestBlend = kBlendFactorMap[uint32_t(rt.dest_blend)];
+        blend_desc.SrcBlendAlpha = kBlendFactorMap[uint32_t(rt.src_blend_alpha)];
+        blend_desc.DestBlendAlpha =
+            kBlendFactorMap[uint32_t(rt.dest_blend_alpha)];
         if (blend_desc.BlendOp == D3D12_BLEND_OP_MIN ||
             blend_desc.BlendOp == D3D12_BLEND_OP_MAX) {
-          blend_desc.SrcBlend = D3D12_BLEND_ONE;
-          blend_desc.DestBlend = D3D12_BLEND_ONE;
-          blend_desc.SrcBlendAlpha = D3D12_BLEND_ONE;
-          blend_desc.DestBlendAlpha = D3D12_BLEND_ONE;
-        } else {
-          blend_desc.SrcBlend = kBlendFactorMap[uint32_t(rt.src_blend)];
-          blend_desc.DestBlend = kBlendFactorMap[uint32_t(rt.dest_blend)];
-          blend_desc.SrcBlendAlpha =
-              kBlendFactorMap[uint32_t(rt.src_blend_alpha)];
-          blend_desc.DestBlendAlpha =
-              kBlendFactorMap[uint32_t(rt.dest_blend_alpha)];
+          set_min_max_blend(rt.blend_op, blend_desc.SrcBlend,
+                            blend_desc.DestBlend, blend_desc.BlendOp);
         }
-        blend_desc.BlendOpAlpha = kBlendOpMap[uint32_t(rt.blend_op_alpha)];
+        if (blend_desc.BlendOpAlpha == D3D12_BLEND_OP_MIN ||
+            blend_desc.BlendOpAlpha == D3D12_BLEND_OP_MAX) {
+          set_min_max_blend(rt.blend_op_alpha, blend_desc.SrcBlendAlpha,
+                            blend_desc.DestBlendAlpha, blend_desc.BlendOpAlpha);
+        }
       }
       blend_desc.RenderTargetWriteMask = rt.write_mask;
     }

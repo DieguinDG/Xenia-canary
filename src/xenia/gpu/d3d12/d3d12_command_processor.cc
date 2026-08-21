@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
+#include <algorithm>
 #include <cstring>
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
@@ -34,8 +35,20 @@ DEFINE_bool(
     "Diagnostic: when a draw binds a linear 320x240 k_16 texture (the "
     "Kinect NUI depth+player frame), log the vertex/pixel shader ucode "
     "hashes, EDRAM render target and every texture fetch bound to that "
-    "draw. Combine with dump_shaders to capture the silhouette pixel "
-    "shader for offline analysis.",
+    "draw.",
+    "GPU");
+
+DEFINE_bool(
+    gpu_texture_num_format_integer, true,
+    "Honor the texture fetch constant's num_format=integer for k_16 textures "
+    "by biasing the shader-visible exponent adjust, so the shader receives the "
+    "raw 0..65535 texel the hardware returns instead of a 0..1 normalized "
+    "sample. Without this, a title that packs data (rather than colour) into a "
+    "texture reads zeros: Dance Central 3's silhouette pixel shader extracts "
+    "the Kinect player index as trunc(frac(texel / 8) * 8), which collapses to "
+    "0 - the background - for every pixel of the body. Deliberately limited to "
+    "k_16: titles also set num_format=integer on ordinary k_8_8_8_8 colour "
+    "textures, and scaling those blew out every Dance Central's bloom.",
     "GPU");
 
 DEFINE_bool(d3d12_bindless, true,
@@ -53,6 +66,39 @@ DECLARE_bool(clear_memory_page_state);
 namespace xe {
 namespace gpu {
 namespace d3d12 {
+
+// Bits per component for the fixed-point texture formats the num_format=integer
+// correction is applied to, 0 for everything else.
+//
+// Only uniform-width fixed-point formats can be corrected through the fetch
+// constant's exponent adjust at all, which is a single multiplier for the whole
+// fetch: a packed format like k_5_6_5 would need a different scale per
+// component, and float, compressed and EDRAM formats are not normalized to
+// begin with.
+//
+// Of those, ONLY k_16 is corrected. The wider nets are deliberately not cast:
+//
+//   k_8* is the ordinary colour path. Titles leave num_format=integer set on
+//   perfectly normal colour textures, and scaling those by 256 blows out
+//   anything that accumulates them - it turned every Dance Central's bloom
+//   into a solid white smear (reported 2026-08-07 with screenshots).
+//
+//   k_16_16 / k_16_16_16_16 are the HDR / multi-channel data path and would
+//   blow out the same way, times 65536. No title here has been shown to need
+//   them raw.
+//
+// k_16 alone is what the case this exists for uses: a single-component depth
+// texture packed with integer data, point-sampled. If another format ever
+// genuinely needs it, add it with the title evidence next to it - a wrong
+// entry here is invisible until someone notices the lighting is wrong.
+static uint32_t GetUniformFixedPointComponentBits(xenos::TextureFormat format) {
+  switch (format) {
+    case xenos::TextureFormat::k_16:
+      return 16;
+    default:
+      return 0;
+  }
+}
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -4566,6 +4612,51 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     }
     xe::smallcpy_const<kFetchConstantsSize>(
         fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+
+    // num_format=integer means the fetch returns the RAW texel (0..255,
+    // 0..65535) rather than a 0..1 normalized sample. The texture cache maps
+    // every fixed-point format to a UNORM DXGI format and has no unnormalized
+    // mode (see the "Do NOT add integer DXGI formats" note in
+    // d3d12_texture_cache.h), so the shader gets value/(2^bits - 1) and any
+    // title that packs data instead of colour into a texture reads ~0.
+    //
+    // Both shader translators already apply the fetch constant's exponent
+    // adjust to the sampled result at runtime, so the scale can be folded into
+    // it here - on the SHADER-VISIBLE COPY only, leaving the guest's register
+    // file and every CPU-side consumer of the fetch constant untouched.
+    // Biasing by the component width multiplies by 2^bits instead of the exact
+    // 2^bits - 1; the difference is value/(2^bits - 1) < 1.0, far too small to
+    // cross the trunc()/frac() boundaries this kind of shader is built out of.
+    //
+    // Found via Dance Central 3: its silhouette shader reads the Kinect depth
+    // texture the title itself builds (k_16, num_format=integer, its own fetch
+    // constant so nothing on our side could bias it) and derives the player
+    // index as trunc(frac(texel / 8) * 8). Normalized, that is 0 for every
+    // pixel - the whole body classified as background, panel intact, no body.
+    if (cvars::gpu_texture_num_format_integer) {
+      auto* fetch_words = reinterpret_cast<uint32_t*>(fetch_constants);
+      for (uint32_t i = 0; i < 32; ++i) {
+        uint32_t* words = fetch_words + i * 6;
+        if (xenos::FetchConstantType(words[0] & 0x3) !=
+            xenos::FetchConstantType::kTexture) {
+          continue;
+        }
+        if (!(words[3] & 0x1)) {
+          continue;  // num_format = fraction: already what we sample.
+        }
+        const uint32_t component_bits = GetUniformFixedPointComponentBits(
+            xenos::TextureFormat(words[1] & 0x3F));
+        if (!component_bits) {
+          continue;
+        }
+        // exp_adjust is a signed 6-bit field at bit 13.
+        const int32_t exp_adjust = int32_t(words[3] << 13) >> 26;
+        const int32_t biased =
+            std::min(exp_adjust + int32_t(component_bits), int32_t(31));
+        words[3] = (words[3] & ~(uint32_t(0x3F) << 13)) |
+                   ((uint32_t(biased) & 0x3F) << 13);
+      }
+    }
 
     cbuffer_binding_fetch_.up_to_date = true;
     current_graphics_root_up_to_date_ &=

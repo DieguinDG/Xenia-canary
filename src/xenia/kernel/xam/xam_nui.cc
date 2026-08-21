@@ -145,6 +145,11 @@ struct NuiPlayerSlot {
   float x = 0.0f;
   float y = 0.0f;
   float z = 0.0f;
+  // Whether this slot's body has EVER had a full skeleton solve. A body that
+  // sits position-only forever is furniture the sensor mistook for a person (a
+  // curtain, a chair); one that has been tracked is a real player. Used to
+  // keep ghosts out of the low slots titles care about.
+  bool ever_tracked = false;
 };
 
 struct NuiPlayerSlotObservation {
@@ -152,6 +157,7 @@ struct NuiPlayerSlotObservation {
   float x;
   float y;
   float z;
+  bool tracked;
 };
 
 std::mutex g_nui_player_slots_mutex;
@@ -216,6 +222,7 @@ void UpdateNuiPlayerSlots(const NuiPlayerSlotObservation* bodies,
       target->x = body.x;
       target->y = body.y;
       target->z = body.z;
+      target->ever_tracked |= body.tracked;
       continue;  // already holds its slot; nothing to announce
     }
 
@@ -241,7 +248,9 @@ void UpdateNuiPlayerSlots(const NuiPlayerSlotObservation* bodies,
         away_for_seconds = slot.missing_frames / kNuiSkeletonFramesPerSecond;
       }
     }
+    bool reclaimed_same_person = false;
     if (target) {
+      reclaimed_same_person = true;
       XELOGI(
           "NUI player slot {} reclaimed: tracking id {} -> {} ({:.2f} m away, "
           "gone for {:.1f} s) - same player, new id",
@@ -266,6 +275,46 @@ void UpdateNuiPlayerSlots(const NuiPlayerSlotObservation* bodies,
     target->x = body.x;
     target->y = body.y;
     target->z = body.z;
+    // A reclaim is BY DEFINITION the same person under a new tracking id, and
+    // a returning body's first frames are position-only - so a reclaim must
+    // never erase the fact that this person has been fully tracked.
+    // Overwriting it here did exactly that, which made the ghost-swap below
+    // treat a real player as furniture and exchange two real players' slots
+    // on every reclaim: both dancers cycled through slot 0, sharing one
+    // silhouette colour and one in-game player binding.
+    if (reclaimed_same_person) {
+      target->ever_tracked |= body.tracked;
+    } else {
+      target->ever_tracked = body.tracked;
+    }
+  }
+
+  // Keep ghosts out of the low slots. Slot order is what titles bind players
+  // to (the guest skeleton index and the enrollment index both come from it),
+  // and slot 0 in particular gates several titles' single-player flows. A
+  // curtain the sensor mistook for a body during start-up can grab slot 0
+  // before the real player walks in; once that player produces a full skeleton
+  // solve while the lower slot's occupant never has, swap the two slots. A
+  // ghost has no identity worth preserving, so the swap costs nothing; two
+  // real players never swap (both have ever_tracked set).
+  for (uint32_t low = 0; low + 1 < kNuiPlayerSlotCount; ++low) {
+    auto& lower = g_nui_player_slots[low];
+    if (lower.tracking_id == kNuiInvalidTrackingId || lower.ever_tracked) {
+      continue;
+    }
+    for (uint32_t high = low + 1; high < kNuiPlayerSlotCount; ++high) {
+      auto& higher = g_nui_player_slots[high];
+      if (higher.tracking_id == kNuiInvalidTrackingId ||
+          !higher.ever_tracked) {
+        continue;
+      }
+      XELOGI(
+          "NUI player slot {} (never-tracked id {}) swapped with slot {} "
+          "(tracked id {}): real player takes the lower slot",
+          low, lower.tracking_id, high, higher.tracking_id);
+      std::swap(lower, higher);
+      break;
+    }
   }
 }
 
@@ -281,6 +330,31 @@ uint32_t GetNuiPlayerSlot(uint32_t tracking_id) {
     }
   }
   return kNuiPlayerSlotCount;
+}
+
+// How many PEOPLE the registry currently holds, counting anyone inside their
+// grace window. This is the multi-player test to use everywhere: a frame's
+// tracked-body count fluctuates constantly (the sensor drops a body to
+// position-only all the time, and full solves are capped at two), so keying
+// "is this a solo session?" on it makes a two-player room look solo several
+// times a second.
+bool IsNuiPlayerSlotOccupied(uint32_t slot) {
+  if (slot >= kNuiPlayerSlotCount) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_nui_player_slots_mutex);
+  return g_nui_player_slots[slot].tracking_id != kNuiInvalidTrackingId;
+}
+
+uint32_t GetNuiLivePlayerCount() {
+  std::lock_guard<std::mutex> lock(g_nui_player_slots_mutex);
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < kNuiPlayerSlotCount; ++i) {
+    if (g_nui_player_slots[i].tracking_id != kNuiInvalidTrackingId) {
+      ++count;
+    }
+  }
+  return count;
 }
 
 // The tracking id holding a slot, or 0. Lets the per-player XAM exports answer
@@ -300,17 +374,23 @@ uint32_t GetNuiTrackingIdForPlayerSlot(uint32_t slot) {
 // numbering a bijection, so the players stay distinct.
 uint32_t GetNuiEnrollmentIndexForTrackingId(uint32_t tracking_id,
                                             uint32_t bound_tracking_id) {
-  uint32_t slot = GetNuiPlayerSlot(tracking_id);
+  (void)bound_tracking_id;
+  // Straight from the player-slot registry, like every other per-player index.
+  //
+  // This used to swap the primary body's slot with slot 0 so the "current"
+  // player always enrolled as 0. That is poison for Just Dance: its whole
+  // player identity runs through the Kinect Identity API - JD's Kinect adapter
+  // resolves a player's body with
+  // `VisualIdentity::GetIdentitySkeletonIndex(deviceId)`, i.e. a JD DeviceId
+  // IS an identity/enrollment index (jd18src Adapter_Kinect_Win32.cpp:243) -
+  // whereas Dance Central binds by skeleton slot and never noticed. The
+  // "primary" body is whichever one the sensor solved first this frame, so it
+  // changes with every multiplex rotation and every dropout: two dancers kept
+  // exchanging enrollment 0 and 1, and JD, resolving both players through the
+  // same churning identity index, put them on one slot with one silhouette.
+  const uint32_t slot = GetNuiPlayerSlot(tracking_id);
   if (slot >= kNuiPlayerSlotCount) {
     return kNuiInvalidEnrollmentIndex;
-  }
-  const uint32_t bound_slot = GetNuiPlayerSlot(bound_tracking_id);
-  if (bound_slot < kNuiPlayerSlotCount) {
-    if (slot == bound_slot) {
-      slot = 0;
-    } else if (slot == 0) {
-      slot = bound_slot;
-    }
   }
   static_assert(kNuiPlayerSlotCount <= kNuiMaxEnrollmentCount,
                 "every player slot must be a valid NUI enrollment index");
@@ -400,7 +480,21 @@ constexpr uint32_t kNuiD3DCommonTypeTexture = 3;
 constexpr uint32_t kNuiD3DCommonD3DCreated = 0x00100000;
 constexpr uint32_t kNuiD3DCommonCpuCachedMemory = 0x00200000;
 constexpr uint32_t kNuiD3DFlushInitialValue = 0xFFFF0000;
+// The NUI runtime owns its frame textures for the life of the stream; a title
+// that Releases the pFrameTexture it got from a NUI_IMAGE_FRAME must never
+// drive the count to zero. Just Dance 3 does exactly that, and with the old
+// ReferenceCount of 1 (plus the D3DCreated flag saying "D3D allocated this,
+// free it") its release path handed the sentinel to the heap, which read a
+// block header at sentinel-0x10 that does not exist - an access violation on
+// the boot thread that looked like a hang. A large count plus no D3DCreated
+// makes the object permanently live, which is what hardware behaves like.
+constexpr uint32_t kNuiD3DResourceStaticRefCount = 0x40000000;
 constexpr uint32_t kNuiD3DTextureObjectSize = 128;
+// One NUI_IMAGE_FRAME, and how many a title may hold at once (its
+// NuiImageStreamOpen frame limit; the XDK caps that at 0x30, real titles ask
+// for 1 or 2).
+constexpr uint32_t kNuiImageFrameNodeSize = 64;
+constexpr uint32_t kNuiImageFrameNodeRingSize = 8;
 constexpr uint32_t kNuiD3DTextureIdentifier = 0x4E554954;  // "NUIT"
 constexpr uint32_t kNuiD3DTextureFormatOffset = 0x1C;
 
@@ -439,6 +533,28 @@ struct NuiImageBufferMirror {
 std::mutex g_nui_image_buffer_mirrors_mutex;
 std::vector<NuiImageBufferMirror> g_nui_image_buffer_mirrors;
 
+// True only if every page of [address, address + size) is completely
+// unallocated in `heap`.
+//
+// This has to be checked by hand because AllocFixed will NOT do it for us:
+// its "already reserved" guard only runs for a PURE reserve, and we pass
+// Reserve|Commit, so it silently succeeds on top of whatever the title
+// already owns there - the same trap that once put five of our own buffers
+// on one page. Our mirrors registry catches collisions with ourselves; this
+// catches collisions with the GAME, which is worse (we would be handing the
+// GPU a fetch base pointing into the title's own resources, and painting a
+// camera frame over them 30 times a second).
+bool NuiHeapRangeIsFree(BaseHeap* heap, uint32_t address, uint32_t size) {
+  if (!heap || !size) {
+    return false;
+  }
+  HeapAllocationInfo info = {};
+  if (!heap->QueryRegionInfo(address, &info)) {
+    return false;
+  }
+  return info.state == 0 && info.region_size >= size;
+}
+
 uint32_t AllocNuiImageBuffer(Memory* memory, uint32_t size) {
   if (!memory || !size) {
     return 0;
@@ -476,6 +592,11 @@ uint32_t AllocNuiImageBuffer(Memory* memory, uint32_t size) {
       const uint32_t heap_virtual =
           physical_heap->heap_base() + (physical - host_offset);
       if (uint64_t(heap_virtual) + aligned_size > 0x100000000ull) {
+        continue;
+      }
+      // Both ends must be untouched territory, not just free of OUR buffers.
+      if (!NuiHeapRangeIsFree(physical_heap, heap_virtual, aligned_size) ||
+          !NuiHeapRangeIsFree(virtual_heap, physical, aligned_size)) {
         continue;
       }
       if (!physical_heap->AllocFixed(
@@ -531,13 +652,51 @@ void MirrorNuiImageBuffersToLowVirtual(Memory* memory) {
   if (!memory) {
     return;
   }
-  std::lock_guard<std::mutex> lock(g_nui_image_buffer_mirrors_mutex);
-  for (const auto& entry : g_nui_image_buffer_mirrors) {
-    const auto* src = memory->TranslateVirtual<const uint8_t*>(entry.primary);
-    auto* dst = memory->TranslateVirtual<uint8_t*>(entry.mirror);
-    if (src && dst) {
-      std::memcpy(dst, src, entry.size);
+  // TranslateVirtual is pure address arithmetic into Xenia's 4 GiB
+  // reservation: it happily returns a pointer to a range the guest has since
+  // freed or re-protected, and touching that from the sensor poller kills the
+  // HOST process outright - no guest crash dump, the log simply stops
+  // mid-frame. (Dance Central 2 did exactly that after finishing a song.)
+  // Verify both ends are still committed and writable every time, and retire
+  // a mirror for good once it is not.
+  const auto range_ok = [memory](uint32_t address, uint32_t size,
+                                 bool need_write) {
+    if (!address || !size) {
+      return false;
     }
+    auto* heap = memory->LookupHeap(address);
+    if (!heap || heap != memory->LookupHeap(address + size - 1)) {
+      return false;
+    }
+    const auto access = heap->QueryRangeAccess(address, address + size - 1);
+    if (need_write) {
+      return access == xe::memory::PageAccess::kReadWrite ||
+             access == xe::memory::PageAccess::kExecuteReadWrite;
+    }
+    return access == xe::memory::PageAccess::kReadOnly ||
+           access == xe::memory::PageAccess::kReadWrite ||
+           access == xe::memory::PageAccess::kExecuteReadOnly ||
+           access == xe::memory::PageAccess::kExecuteReadWrite;
+  };
+
+  std::lock_guard<std::mutex> lock(g_nui_image_buffer_mirrors_mutex);
+  for (auto it = g_nui_image_buffer_mirrors.begin();
+       it != g_nui_image_buffer_mirrors.end();) {
+    if (!range_ok(it->primary, it->size, false) ||
+        !range_ok(it->mirror, it->size, true)) {
+      XELOGW(
+          "Kinect v1 NUI image buffer mirror {:08X} -> {:08X} ({} bytes) is no "
+          "longer mapped; dropping it",
+          it->primary, it->mirror, it->size);
+      it = g_nui_image_buffer_mirrors.erase(it);
+      continue;
+    }
+    const auto* src = memory->TranslateVirtual<const uint8_t*>(it->primary);
+    auto* dst = memory->TranslateVirtual<uint8_t*>(it->mirror);
+    if (src && dst) {
+      std::memcpy(dst, src, it->size);
+    }
+    ++it;
   }
 }
 
@@ -921,7 +1080,6 @@ class KinectV1SkeletonRuntime {
     sticky_tracked_ids_[0].store(0, std::memory_order_relaxed);
     sticky_tracked_ids_[1].store(0, std::memory_order_relaxed);
     ResetNuiPlayerSlots();
-    guest_slot_owner_.fill(kNuiInvalidTrackingId);
     latest_depth_valid_.store(false, std::memory_order_relaxed);
     pending_depth_timestamp_.store(0, std::memory_order_relaxed);
     pending_depth_frame_number_.store(0, std::memory_order_relaxed);
@@ -1752,8 +1910,85 @@ class KinectV1SkeletonRuntime {
       return false;
     };
 
-    // 1) FindStickyIDs.
+    // 0) MULTIPLEXING. The sensor solves full skeletons for at most TWO bodies
+    //    (XDK NuiSkeleton.h: NUI_SKELETON_MAX_TRACKED_COUNT 2) - the rest come
+    //    back position-only, with no joints. With three or more people the
+    //    sticky selection below would hand the two slots to whoever arrived
+    //    first and never let go, so a third player would never get a skeleton.
+    //    Consoles have the same sensor; Just Dance's engine time-slices the
+    //    slots across everyone (KinectDevice_v18sensor_Multiplexing.cpp,
+    //    MultiplexingPolicy_Multiplex4) and replays held joints during the
+    //    gaps. Reproduce that for every title: round-robin pairs over the
+    //    bodies in PLAYER-SLOT-REGISTRY order (stable per person), advancing
+    //    every few frames.
+    //
+    //    The first version rotated every frame with a hungriest-two picker;
+    //    measured with 3 people it ping-ponged the pair each frame ([109,106]
+    //    <-> [108,106] 290 times), one body never rotated out (ties broke by
+    //    sensor-slot order), and the SDK never got consecutive frames to
+    //    settle a newly selected body's solve - recognition took visibly
+    //    long. A held pair plus fair rotation fixes both.
+    uint32_t active_ids[kNuiSkeletonCount] = {};
+    uint32_t active_bodies = 0;
+    {
+      // Order by registry slot: person-stable, and slot order matches the
+      // guest skeleton indexes titles bind to.
+      struct {
+        uint32_t slot;
+        uint32_t id;
+      } ordered[kNuiSkeletonCount];
+      for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+        const auto& skeleton = frame.skeleton_data[i];
+        if (skeleton.tracking_state == kNuiSkeletonNotTracked ||
+            !skeleton.tracking_id) {
+          continue;
+        }
+        const uint32_t slot = GetNuiPlayerSlot(skeleton.tracking_id);
+        ordered[active_bodies].slot =
+            slot < kNuiPlayerSlotCount ? slot : kNuiPlayerSlotCount + i;
+        ordered[active_bodies].id = skeleton.tracking_id;
+        ++active_bodies;
+      }
+      std::sort(ordered, ordered + active_bodies,
+                [](const auto& a, const auto& b) { return a.slot < b.slot; });
+      for (uint32_t i = 0; i < active_bodies; ++i) {
+        active_ids[i] = ordered[i].id;
+      }
+    }
+
     uint32_t track_ids[kNuiSkeletonMaxTrackedCount] = {0, 0};
+    if (active_bodies > kNuiSkeletonMaxTrackedCount &&
+        cvars::xam_nui_multiplex_skeletons) {
+      // Hold each pair for several frames so the SDK has consecutive frames
+      // to converge the newly selected body's solve, then advance the base:
+      // (0,1) -> (1,2) -> (2,0) -> ... Every body is selected in 2 of every
+      // k steps - equal duty for everyone, and the joint-hold in
+      // PollSkeletonFrameOnce covers the one step a body sits out.
+      constexpr uint32_t kMultiplexRotatePeriodFrames = 5;  // ~166 ms at 30 Hz
+      if (++multiplex_period_frames_ >= kMultiplexRotatePeriodFrames) {
+        multiplex_period_frames_ = 0;
+        ++multiplex_rotation_base_;
+      }
+      const uint32_t base = multiplex_rotation_base_ % active_bodies;
+      track_ids[0] = active_ids[base];
+      track_ids[1] = active_ids[(base + 1) % active_bodies];
+      static uint32_t last_logged[kNuiSkeletonMaxTrackedCount] = {0, 0};
+      if (track_ids[0] != last_logged[0] || track_ids[1] != last_logged[1]) {
+        last_logged[0] = track_ids[0];
+        last_logged[1] = track_ids[1];
+        XELOGI(
+            "Kinect v1 multiplexing {} bodies across {} full-tracking slots: "
+            "now [{}, {}]",
+            active_bodies, kNuiSkeletonMaxTrackedCount, track_ids[0],
+            track_ids[1]);
+      }
+      sticky_tracked_ids_[0].store(track_ids[0], std::memory_order_relaxed);
+      sticky_tracked_ids_[1].store(track_ids[1], std::memory_order_relaxed);
+      SetTrackedSkeletons(track_ids[0], track_ids[1], true);
+      return;
+    }
+
+    // 1) FindStickyIDs.
     for (uint32_t i = 0; i < kNuiSkeletonMaxTrackedCount; ++i) {
       const uint32_t sticky =
           sticky_tracked_ids_[i].load(std::memory_order_relaxed);
@@ -1883,100 +2118,80 @@ class KinectV1SkeletonRuntime {
 
   void PublishDepthPlayerIndexRemap(const NuiSkeletonFrame& frame,
                                     uint32_t bound_tracking_id) {
+    (void)bound_tracking_id;
     std::array<uint32_t, kNuiImagePlayerIndexMask + 1> remap{};
     // Counts only FULLY TRACKED bodies, which is what decides the solo
-    // fallback below. Position-only bodies are mapped too (see the third pass)
-    // but must not switch that fallback off: a spurious position-only blob in
-    // the room would otherwise change the behaviour of a genuine solo session,
-    // which is the path DC3's working silhouette depends on.
+    // fallback below. Position-only bodies may be mapped too but must not
+    // switch that fallback off: a spurious position-only blob in the room
+    // would otherwise change the behaviour of a genuine solo session, which
+    // is the path DC3's working silhouette depends on.
     uint32_t tracked_count = 0;
     uint32_t single_guest_player_index = 0;
-    uint32_t next_guest_player_index = 1;
     // The XDK defines the segmentation index as "the index of this player's
-    // skeleton in the corresponding frame's NUI_SKELETON_FRAME data" (+1, since
-    // 0 means no player there). We repack the frame's bodies into guest slots in
-    // ConvertSkeletonFrameToGuest, so the depth bits have to be repacked in
-    // EXACTLY the same order or a title cuts out the wrong dancer.
-    auto map_skeleton = [&](uint32_t host_player_index,
-                            uint32_t guest_player_index, uint32_t state) {
-      if (!guest_player_index ||
-          guest_player_index > kNuiImagePlayerIndexMask) {
-        return false;
-      }
-      if (!host_player_index || host_player_index > kNuiImagePlayerIndexMask) {
-        return false;
-      }
-      remap[host_player_index] = guest_player_index;
-      if (state == kNuiSkeletonTracked) {
-        if (!single_guest_player_index) {
-          single_guest_player_index = guest_player_index;
-        }
-        ++tracked_count;
-      }
-      return true;
-    };
-
-    // Same three passes, in the same order, as ConvertSkeletonFrameToGuest:
-    // the bound body first, then the remaining fully tracked bodies, then the
-    // position-only ones.
-    //
-    // That third pass is the one that used to be missing. The sensor solves
-    // full joints for at most NUI_SKELETON_MAX_TRACKED_COUNT = 2 bodies, so in
-    // a four-player game the third and fourth dancers arrive position-only -
-    // but the segmentation still labels THEIR pixels too, which is how a title
-    // draws them and scores them off the silhouette alone. Leaving them out of
-    // the remap let their raw host index fall through unchanged, so it could
-    // collide with the guest index already handed to a tracked body and two
-    // different dancers ended up sharing one silhouette.
-    auto map_pass = [&](bool want_bound, uint32_t want_state) {
+    // skeleton in the corresponding frame's NUI_SKELETON_FRAME data" (+1,
+    // since 0 means no player there). ConvertSkeletonFrameToGuest places each
+    // body at guest index = its PLAYER-SLOT-REGISTRY slot, so the depth bits
+    // must be repacked from EXACTLY the same source or a title cannot match
+    // silhouette pixels to a dancer. The previous version still repacked in
+    // the old bound-first arrival order after the skeletons had moved to
+    // registry order: every silhouette carried an index pointing at the wrong
+    // (or no) skeleton, so Just Dance's coach selection drew every dancer in
+    // the unassigned grey, in-game slots showed half-grey strangers, and a
+    // returning solo player (new tracking id, index reshuffled by the old
+    // bound-first rule) lost their silhouette entirely.
+    auto map_state_pass = [&](uint32_t want_state) {
       for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-        if (next_guest_player_index > kNuiImagePlayerIndexMask) {
-          return;
-        }
         const auto& skeleton = frame.skeleton_data[i];
-        if (skeleton.tracking_state != want_state) {
+        if (skeleton.tracking_state != want_state || !skeleton.tracking_id) {
           continue;
         }
-        const bool is_bound = bound_tracking_id != kNuiInvalidTrackingId &&
-                              skeleton.tracking_id == bound_tracking_id;
-        if (is_bound != want_bound) {
+        const uint32_t registry_slot = GetNuiPlayerSlot(skeleton.tracking_id);
+        if (registry_slot >= kNuiPlayerSlotCount) {
+          continue;  // first frame of a brand-new body; mapped next frame
+        }
+        const uint32_t guest_player_index = registry_slot + 1;
+        if (guest_player_index > kNuiImagePlayerIndexMask ||
+            i + 1 > kNuiImagePlayerIndexMask) {
           continue;
         }
-        if (map_skeleton(i + 1, next_guest_player_index, want_state)) {
-          ++next_guest_player_index;
-        }
-        if (want_bound) {
-          return;  // there is only ever one bound body
+        remap[i + 1] = guest_player_index;
+        if (want_state == kNuiSkeletonTracked) {
+          if (!single_guest_player_index) {
+            single_guest_player_index = guest_player_index;
+          }
+          ++tracked_count;
         }
       }
     };
-
-    map_pass(true, kNuiSkeletonTracked);
-    map_pass(false, kNuiSkeletonTracked);
-    // Only give position-only bodies an index of their own once the sensor is
-    // SATURATED - that is the only situation where a real extra dancer has no
-    // choice but to arrive position-only, because full joints are capped at
-    // NUI_SKELETON_MAX_TRACKED_COUNT.
-    //
-    // Below that cap a position-only body is almost always noise: a second
-    // detection of the same person, a reflection, furniture, someone walking
-    // past. Handing it its own index splits pixels off the player's silhouette
-    // into an index the title does not draw, which visibly broke Just Dance's
-    // silhouette (a solo session logs tracked_count=1 position_only=1 all the
-    // time). Under the cap we keep the long-proven behaviour: those pixels fall
-    // through to the solo collapse below and stay with the player.
-    // Shares the multiplayer switch, so one cvar turns off every multi-player
-    // change at once if any of them misbehaves.
-    if (cvars::xam_nui_multiplayer_identity &&
-        tracked_count >= kNuiSkeletonMaxTrackedCount) {
-      map_pass(false, kNuiSkeletonPositionOnly);
+    map_state_pass(kNuiSkeletonTracked);
+    // Whether this is a multi-player room is decided by the REGISTRY (how many
+    // people it holds), never by this frame's tracked-body count. The sensor
+    // drops a body to position-only constantly and solves at most two at once,
+    // so with two people in the room `tracked_count` is 1 for a large share of
+    // frames - and keying on it meant that on all those frames the second
+    // person got no index of their own AND the solo collapse below painted
+    // their pixels with the first person's index. That is exactly "the
+    // silhouette merges us": two dancers, one colour, one player.
+    const uint32_t live_player_count = GetNuiLivePlayerCount();
+    const bool multi_player_room =
+        cvars::xam_nui_multiplayer_identity && live_player_count > 1;
+    if (multi_player_room) {
+      map_state_pass(kNuiSkeletonPositionOnly);
     }
-
+    // In a genuine solo session collapse stray indices into the player (see
+    // RemapDepthPlayerIndex); with several people mapped, strays stay
+    // unmapped so they can never recolour someone else's silhouette.
     for (uint32_t i = 0; i < remap.size(); ++i) {
       depth_player_index_remap_[i].store(remap[i], std::memory_order_relaxed);
     }
+    // The solo collapse (stray/unlabelled depth pixels are painted as the one
+    // player, the path DC3's silhouette has always depended on) is likewise
+    // gated on there being genuinely ONE person in the room, not on this
+    // frame happening to carry one tracked body.
     depth_single_guest_player_index_.store(
-        tracked_count == 1 ? single_guest_player_index : 0,
+        (live_player_count <= 1 && tracked_count == 1)
+            ? single_guest_player_index
+            : 0,
         std::memory_order_relaxed);
   }
 
@@ -3692,6 +3907,54 @@ class KinectV1SkeletonRuntime {
     // bodies. This is what populates the depth player index / body silhouette.
     DriveTrackedSkeletons(frame);
 
+    // Hold the joints of a body whose full-tracking slot was just handed to
+    // someone else, so multiplexing (see DriveTrackedSkeletons) does not make
+    // the extra dancers blink in and out at half the frame rate. Just Dance's
+    // own multiplexer does exactly this - multiplexSkeletons_PatchUp copies the
+    // previous frame's tracked data over a body that has dropped to
+    // position-only - and titles that do NOT multiplex themselves need it even
+    // more, since they would otherwise see a skeleton appear and vanish. The
+    // hold is bounded: after kNuiMultiplexHoldFrames without a real solve the
+    // body reverts to position-only, so a player who actually walked away stops
+    // being reported as tracked.
+    if (cvars::xam_nui_multiplex_skeletons) {
+      constexpr uint32_t kNuiMultiplexHoldFrames = 15;  // ~0.5 s at 30 Hz
+      // Keyed on the PERSON (their player-slot registry slot), not on the
+      // tracking id: the sensor hands a returning body a brand-new id
+      // constantly, and keying on the id threw away the person's joints on
+      // every reclaim - exactly when they are needed most, because a
+      // reappearing body's first frames are position-only.
+      for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
+        auto& skeleton = frame.skeleton_data[i];
+        if (skeleton.tracking_state == kNuiSkeletonNotTracked ||
+            !skeleton.tracking_id) {
+          continue;
+        }
+        const uint32_t person = GetNuiPlayerSlot(skeleton.tracking_id);
+        if (person >= kNuiPlayerSlotCount) {
+          continue;  // brand-new body, no identity yet
+        }
+        auto& hold = multiplex_hold_[person];
+        if (skeleton.tracking_state == kNuiSkeletonTracked) {
+          hold.tracking_id = skeleton.tracking_id;
+          hold.age_frames = 0;
+          hold.data = skeleton;
+          continue;
+        }
+        if (hold.tracking_id && hold.age_frames < kNuiMultiplexHoldFrames) {
+          ++hold.age_frames;
+          // Keep the sensor's fresh body position; replay the held joints.
+          const NuiVector4 live_position = skeleton.position;
+          const uint32_t live_id = skeleton.tracking_id;
+          skeleton = hold.data;
+          skeleton.position = live_position;
+          skeleton.tracking_id = live_id;
+          skeleton.tracking_state = kNuiSkeletonTracked;
+        }
+      }
+    }
+
+
     // Refresh the stable player-slot registry from every body the sensor can
     // see, tracked or position-only: the extra dancers a multi-player title
     // shows are position-only bodies (the sensor solves full joints for at most
@@ -3705,8 +3968,10 @@ class KinectV1SkeletonRuntime {
             !skeleton.tracking_id) {
           continue;
         }
-        bodies[body_count++] = {skeleton.tracking_id, skeleton.position.x,
-                                skeleton.position.y, skeleton.position.z};
+        bodies[body_count++] = {
+            skeleton.tracking_id, skeleton.position.x, skeleton.position.y,
+            skeleton.position.z,
+            skeleton.tracking_state == kNuiSkeletonTracked};
       }
       UpdateNuiPlayerSlots(bodies.data(), body_count);
     }
@@ -3980,52 +4245,18 @@ class KinectV1SkeletonRuntime {
     }
 
     std::array<bool, kNuiSkeletonCount> copied{};
-    // Sticky guest slots. Without this a body's guest index is only its rank in
-    // the compaction below, so the instant the primary body drops to
-    // position-only it stops being copied first and a second body slides into
-    // guest slot 0 - then they swap back when it recovers. Measured on
-    // 2026-07-28 with two bodies present: ids 54 and 106 exchanged guest slots
-    // mid-session. Titles treat the guest slot as an identity (Just Dance 4
-    // stores it in the Kinect player record its coach binding hangs off), so a
-    // swap silently hands one dancer's coach to the other person. Each body
-    // therefore keeps the index it already holds.
-    //
-    // Guest slot 0 is NOT part of that: it is reserved for the primary body for
-    // as long as one exists, held even on frames where that body is only
-    // position-only - which is precisely the dropout that let the other body
-    // steal it. Reserving it also repairs the first version of this code, which
-    // let a body that had merely *once* owned slot 0 keep it: a ghost body
-    // (a curtain, id 8) claimed slot 0 during start-up, kept it through the
-    // whole 30 s player-slot grace, and pushed the real dancer to slot 1 -
-    // Just Dance 4 then bound its coach to skeleton 1 and scored nothing
-    // (move_evals fell from 70 to 0). A body that is not the primary never gets
-    // slot 0, so no ghost can squat there.
-    std::array<uint32_t, kNuiSkeletonCount> next_slot_owner;
-    next_slot_owner.fill(kNuiInvalidTrackingId);
-    const bool have_primary = bound_tracking_id != kNuiInvalidTrackingId;
-    if (have_primary) {
-      next_slot_owner[0] = bound_tracking_id;
-    }
-    auto claim_guest_index = [&](uint32_t tracking_id) -> uint32_t {
-      if (have_primary && tracking_id == bound_tracking_id) {
-        return 0;
-      }
-      const uint32_t first = have_primary ? 1u : 0u;
-      for (uint32_t i = first; i < kNuiSkeletonCount; ++i) {
-        if (guest_slot_owner_[i] == tracking_id &&
-            next_slot_owner[i] == kNuiInvalidTrackingId) {
-          next_slot_owner[i] = tracking_id;
-          return i;
-        }
-      }
-      for (uint32_t i = first; i < kNuiSkeletonCount; ++i) {
-        if (next_slot_owner[i] == kNuiInvalidTrackingId) {
-          next_slot_owner[i] = tracking_id;
-          return i;
-        }
-      }
-      return kNuiSkeletonCount;
-    };
+    // Each PERSON keeps one guest skeleton index for the whole session: the
+    // index is the player-slot registry slot, which survives tracking-id
+    // churn (position-based reclaim), multiplexing rotation, and dropouts up
+    // to the grace period. Titles bind players/coaches to the guest index, so
+    // this is what keeps three dancers three separate people in-game. The
+    // registry also keeps never-tracked ghosts out of the low slots (see
+    // UpdateNuiPlayerSlots), which is what used to require reserving slot 0
+    // for the bound body here. Earlier schemes - rank-in-compaction, then
+    // sticky-by-tracking-id with a slot-0 reservation - both collapsed
+    // multiple people onto one slot the moment the primary rotated under
+    // skeleton multiplexing: the reservation followed best_tracking_id, which
+    // changes with the rotation, so all three people took turns in slot 0.
     auto copy_skeleton = [&](uint32_t host_index, uint32_t guest_index,
                              bool bound) {
       const auto& host_skeleton = host_frame.skeleton_data[host_index];
@@ -4071,78 +4302,39 @@ class KinectV1SkeletonRuntime {
       // used to compensate for that missing mapping were retired with it.
       copied[host_index] = true;
     };
-
-    // The bound body still claims first, so on a fresh session the player the
-    // title cares about lands in guest slot 0.
-    if (bound_tracking_id != kNuiInvalidTrackingId) {
-      for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-        const auto& host_skeleton = host_frame.skeleton_data[i];
-        if (host_skeleton.tracking_state == kNuiSkeletonTracked &&
-            host_skeleton.tracking_id == bound_tracking_id) {
-          const uint32_t guest_index = claim_guest_index(bound_tracking_id);
-          if (guest_index < kNuiSkeletonCount) {
-            copy_skeleton(i, guest_index, true);
-          }
-          break;
-        }
+    // Registry-slot mapping, tracked bodies first so the free-index fallback
+    // (a body the registry has no slot for - only possible in the first frame
+    // of its life) prefers them.
+    std::array<bool, kNuiSkeletonCount> guest_index_used{};
+    auto place_body = [&](uint32_t host_index) {
+      const auto& host_skeleton = host_frame.skeleton_data[host_index];
+      const uint32_t guest_index = GetNuiPlayerSlot(host_skeleton.tracking_id);
+      // A body the registry has no slot for yet (only possible in the first
+      // frame of its life) is left out entirely rather than given a temporary
+      // index: the depth player-index remap skips it for the same reason, and
+      // skeleton and silhouette must never disagree about who is who.
+      if (guest_index >= kNuiSkeletonCount || guest_index_used[guest_index]) {
+        return;
       }
-    }
-
+      guest_index_used[guest_index] = true;
+      copy_skeleton(host_index, guest_index,
+                    host_skeleton.tracking_id == bound_tracking_id &&
+                        bound_tracking_id != kNuiInvalidTrackingId);
+    };
     for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
       const auto& host_skeleton = host_frame.skeleton_data[i];
-      if (copied[i] || host_skeleton.tracking_state != kNuiSkeletonTracked) {
-        continue;
+      if (host_skeleton.tracking_state == kNuiSkeletonTracked &&
+          host_skeleton.tracking_id) {
+        place_body(i);
       }
-      const uint32_t guest_index = claim_guest_index(host_skeleton.tracking_id);
-      if (guest_index >= kNuiSkeletonCount) {
-        break;
-      }
-      copy_skeleton(i, guest_index, false);
     }
-
     for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
       const auto& host_skeleton = host_frame.skeleton_data[i];
-      if (copied[i] ||
-          host_skeleton.tracking_state != kNuiSkeletonPositionOnly) {
-        continue;
-      }
-      const uint32_t guest_index = claim_guest_index(host_skeleton.tracking_id);
-      if (guest_index >= kNuiSkeletonCount) {
-        break;
-      }
-      copy_skeleton(i, guest_index, false);
-    }
-
-    // Carry ownership forward for bodies that were not in this frame, so a
-    // momentary dropout does not cost them their slot. An owner the player-slot
-    // registry has already let go (its grace period expired) is cleared, and in
-    // any case a stale owner never blocks a new body - the last pass of
-    // claim_guest_index ignores ownership entirely.
-    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-      if (next_slot_owner[i] != kNuiInvalidTrackingId) {
-        continue;
-      }
-      const uint32_t previous = guest_slot_owner_[i];
-      if (previous == kNuiInvalidTrackingId ||
-          GetNuiPlayerSlot(previous) >= kNuiPlayerSlotCount) {
-        continue;
-      }
-      bool moved_elsewhere = false;
-      for (uint32_t j = 0; j < kNuiSkeletonCount && !moved_elsewhere; ++j) {
-        moved_elsewhere = next_slot_owner[j] == previous;
-      }
-      if (!moved_elsewhere) {
-        next_slot_owner[i] = previous;
+      if (host_skeleton.tracking_state == kNuiSkeletonPositionOnly &&
+          host_skeleton.tracking_id) {
+        place_body(i);
       }
     }
-    for (uint32_t i = 0; i < kNuiSkeletonCount; ++i) {
-      if (guest_slot_owner_[i] != next_slot_owner[i] &&
-          next_slot_owner[i] != kNuiInvalidTrackingId) {
-        XELOGI("Kinect v1 guest skeleton slot {} now holds tracking id {}", i,
-               next_slot_owner[i]);
-      }
-    }
-    guest_slot_owner_ = next_slot_owner;
   }
 
   void StartSkeletonPoller() {
@@ -4323,6 +4515,19 @@ class KinectV1SkeletonRuntime {
   // NuiSkeletonSetTrackedSkeletons seeds them from its thread. A momentary
   // mismatch between the two slots is self-correcting on the next frame.
   std::atomic<uint32_t> sticky_tracked_ids_[kNuiSkeletonMaxTrackedCount] = {};
+  // Multiplexing rotation state (see DriveTrackedSkeletons). Poller thread.
+  uint32_t multiplex_rotation_base_ = 0;
+  uint32_t multiplex_period_frames_ = 0;
+  // Last fully-tracked joints per body, so a body whose full-tracking slot was
+  // just handed to someone else keeps a skeleton instead of blinking out. Just
+  // Dance's own multiplexer does exactly this (multiplexSkeletons_PatchUp).
+  struct NuiMultiplexHold {
+    uint32_t tracking_id = 0;
+    uint32_t age_frames = 0;
+    NuiSkeletonData data = {};
+  };
+  // Indexed by player-slot registry slot (the PERSON), not sensor slot.
+  NuiMultiplexHold multiplex_hold_[kNuiPlayerSlotCount] = {};
   std::atomic_bool poller_running_ = false;
   std::atomic_bool color_poller_running_ = false;
   std::atomic<uint32_t> latest_skeleton_frame_number_ = 0;
@@ -4469,14 +4674,6 @@ class KinectV1SkeletonRuntime {
   // across frames where the SDK drops the floor plane. Skeleton poller thread.
   float gravity_up_[3] = {0.0f, 1.0f, 0.0f};
   bool gravity_up_valid_ = false;
-  // Which tracking id owns each guest skeleton slot, so a body keeps the same
-  // slot for as long as the player-slot registry knows it. Skeleton poller
-  // thread only (written at the end of ConvertSkeletonFrameToGuest).
-  std::array<uint32_t, kNuiSkeletonCount> guest_slot_owner_ = [] {
-    std::array<uint32_t, kNuiSkeletonCount> slots{};
-    slots.fill(kNuiInvalidTrackingId);
-    return slots;
-  }();
 };
 
 KinectV1SkeletonRuntime& GetKinectV1SkeletonRuntime() {
@@ -4622,9 +4819,9 @@ bool HasNuiIdentityPlayer(uint32_t tracking_id) {
          GetNuiPlayerSlot(tracking_id) < kNuiPlayerSlotCount;
 }
 
-// The enrollment index published for a body, matching what
-// ConvertSkeletonFrameToGuest writes into the skeleton frame (including the
-// swap that keeps the primary player on enrollment 0).
+// The enrollment index published for a body, matching exactly what
+// ConvertSkeletonFrameToGuest writes into the skeleton frame: the person's
+// player-slot registry slot.
 uint32_t GetNuiIdentityEnrollmentIndex(uint32_t tracking_id) {
   if (!HasNuiIdentityPlayer(tracking_id)) {
     return kNuiIdentityNoEnrollmentIndex;
@@ -4914,6 +5111,9 @@ std::atomic<uint32_t> g_nui_mini_depth_image_texture_guest_addr{0};
 std::atomic<uint32_t> g_nui_mini_depth_only_image_texture_guest_addr{0};
 std::array<std::atomic<uint32_t>, kNuiImageTypeCount>
     g_nui_image_frame_node_guest_addr_by_type{};
+// Base of each type's node ring, plus the rotating index into it.
+std::array<std::atomic<uint32_t>, kNuiImageTypeCount>
+    g_nui_image_frame_node_ring_index{};
 
 void WriteNuiDepthTextureFetch(uint8_t* texture, uint32_t depth_base,
                                uint32_t width, uint32_t height,
@@ -4936,22 +5136,15 @@ void WriteNuiDepthTextureFetch(uint8_t* texture, uint32_t depth_base,
              (kNuiGpuRequestSize256Bit << 8) |
              (base_address_field << 12);
   fetch[2] = width_minus_one | (height_minus_one << 13);
-  // Real hardware honours num_format=integer above and returns the raw
-  // 0..65535 texel; Xenia's texture cache samples k_16 as R16_UNORM
-  // (normalized 0..1) and does not implement the unnormalized fetch mode
-  // (see the "Do NOT add integer DXGI formats" note in d3d12_texture_cache.h).
-  // Titles depend on the raw value: Dance Central 3's StreamRenderer
-  // silhouette pixel shader extracts the player index as
-  // trunc(frac(value/8)*8), which collapses to 0 (background) for a
-  // normalized sample, leaving the body invisible. The shader translators DO
-  // apply the fetch-constant exp_adjust (result *= 2^exp_adjust) at runtime,
-  // so bias by 2^16: (v/65535)*65536 = v + v/65535, and the extra (< 1.0)
-  // never crosses the trunc()/frac() boundaries these shaders use. Guest CPU
-  // readers of this constant (JD2019's converter, DC1's inlined LockRect)
-  // only decode base/dims and ignore exp_adjust.
-  const uint32_t exp_adjust_raw16 = 16;  // 6-bit signed field at bit 13.
+  // exp_adjust stays 0, exactly like the real runtime's header (built by
+  // NuipInitStreamObject via XGSetTextureHeaderEx from the static D3DFORMAT
+  // table, 0x1A220058 for the depth types): num_format=integer above already
+  // says "hand the shader the raw 0..65535 texel", and the D3D12 command
+  // processor now honors that for every fixed-point fetch when it uploads the
+  // shader-visible fetch constants (gpu_texture_num_format_integer). This used
+  // to carry a hardcoded +16 bias to work around that gap; keeping it would
+  // now double-apply and scale the texel by 2^32.
   fetch[3] = kNuiGpuNumFormatInteger | (kNuiGpuSwizzleABGR << 1) |
-             (exp_adjust_raw16 << 13) |
              (kNuiGpuTextureFilterPoint << 19) |
              (kNuiGpuTextureFilterPoint << 21) |
              (kNuiGpuMipFilterBaseMap << 23) |
@@ -5025,6 +5218,12 @@ uint32_t GetNuiDepthTextureGuestAddress(std::atomic<uint32_t>& slot,
     slot.store(addr, std::memory_order_relaxed);
     XELOGI("Kinect v1 NUI {} D3DTexture sentinel allocated at {:08X}",
            description, addr);
+  } else {
+    // Built once and left alone. Rebuilding it per frame would also undo
+    // whatever the title has done to the object (its own AddRef, or fields it
+    // keeps inside the resource); the pixel buffer address and geometry never
+    // change after allocation, so there is nothing to refresh.
+    return addr;
   }
 
   auto* p = memory->TranslateVirtual<uint8_t*>(addr);
@@ -5034,9 +5233,8 @@ uint32_t GetNuiDepthTextureGuestAddress(std::atomic<uint32_t>& slot,
 
   std::memset(p, 0, kNuiD3DTextureObjectSize);
   xe::store_and_swap<uint32_t>(
-      p + 0x00, kNuiD3DCommonTypeTexture | kNuiD3DCommonD3DCreated |
-                    kNuiD3DCommonCpuCachedMemory);
-  xe::store_and_swap<uint32_t>(p + 0x04, 1);
+      p + 0x00, kNuiD3DCommonTypeTexture | kNuiD3DCommonCpuCachedMemory);
+  xe::store_and_swap<uint32_t>(p + 0x04, kNuiD3DResourceStaticRefCount);
   xe::store_and_swap<uint32_t>(p + 0x10, kNuiD3DTextureIdentifier);
   xe::store_and_swap<uint32_t>(p + 0x14, kNuiD3DFlushInitialValue);
   xe::store_and_swap<uint32_t>(p + 0x18, kNuiD3DFlushInitialValue);
@@ -5104,6 +5302,8 @@ uint32_t GetNuiColorImageTextureGuestAddress() {
     g_nui_color_image_texture_guest_addr.store(addr, std::memory_order_relaxed);
     XELOGI("Kinect v1 NUI color D3DTexture sentinel allocated at {:08X}",
            addr);
+  } else {
+    return addr;  // built once; see GetNuiDepthTextureGuestAddress
   }
 
   auto* p = memory->TranslateVirtual<uint8_t*>(addr);
@@ -5112,9 +5312,8 @@ uint32_t GetNuiColorImageTextureGuestAddress() {
   }
   std::memset(p, 0, kNuiD3DTextureObjectSize);
   xe::store_and_swap<uint32_t>(
-      p + 0x00, kNuiD3DCommonTypeTexture | kNuiD3DCommonD3DCreated |
-                    kNuiD3DCommonCpuCachedMemory);
-  xe::store_and_swap<uint32_t>(p + 0x04, 1);
+      p + 0x00, kNuiD3DCommonTypeTexture | kNuiD3DCommonCpuCachedMemory);
+  xe::store_and_swap<uint32_t>(p + 0x04, kNuiD3DResourceStaticRefCount);
   xe::store_and_swap<uint32_t>(p + 0x10, kNuiD3DTextureIdentifier);
   xe::store_and_swap<uint32_t>(p + 0x14, kNuiD3DFlushInitialValue);
   xe::store_and_swap<uint32_t>(p + 0x18, kNuiD3DFlushInitialValue);
@@ -5139,6 +5338,8 @@ uint32_t GetNuiColorYuvImageTextureGuestAddress() {
         addr, std::memory_order_relaxed);
     XELOGI("Kinect v1 NUI YUV color D3DTexture sentinel allocated at {:08X}",
            addr);
+  } else {
+    return addr;  // built once; see GetNuiDepthTextureGuestAddress
   }
 
   auto* p = memory->TranslateVirtual<uint8_t*>(addr);
@@ -5147,9 +5348,8 @@ uint32_t GetNuiColorYuvImageTextureGuestAddress() {
   }
   std::memset(p, 0, kNuiD3DTextureObjectSize);
   xe::store_and_swap<uint32_t>(
-      p + 0x00, kNuiD3DCommonTypeTexture | kNuiD3DCommonD3DCreated |
-                    kNuiD3DCommonCpuCachedMemory);
-  xe::store_and_swap<uint32_t>(p + 0x04, 1);
+      p + 0x00, kNuiD3DCommonTypeTexture | kNuiD3DCommonCpuCachedMemory);
+  xe::store_and_swap<uint32_t>(p + 0x04, kNuiD3DResourceStaticRefCount);
   xe::store_and_swap<uint32_t>(p + 0x10, kNuiD3DTextureIdentifier);
   xe::store_and_swap<uint32_t>(p + 0x14, kNuiD3DFlushInitialValue);
   xe::store_and_swap<uint32_t>(p + 0x18, kNuiD3DFlushInitialValue);
@@ -5356,16 +5556,38 @@ uint32_t GetNuiImageFrameNodeGuestAddress(uint32_t image_type,
   }
   auto* memory = kernel_state()->memory();
   auto& slot = g_nui_image_frame_node_guest_addr_by_type[image_type];
-  uint32_t addr = slot.load(std::memory_order_relaxed);
-  if (!addr) {
-    addr = memory->SystemHeapAlloc(64);
-    if (!addr) {
+  uint32_t base_addr = slot.load(std::memory_order_relaxed);
+  if (!base_addr) {
+    // A RING of nodes, not one. NuiImageStreamOpen's frame limit is how many
+    // frames a title may hold at once: everything tested so far asked for 1
+    // and released each frame before fetching the next, so reusing a single
+    // node was safe. Just Dance 3 opens three of its four streams with
+    // limit=2 - it keeps the previous NUI_IMAGE_FRAME linked in its own list
+    // while it fetches the next one, and the memset below then wiped the
+    // LIST_ENTRY the title had stored in that still-live node. Its next list
+    // removal walked the zeroed links and died reading guest address 0
+    // (crash at 0x82480D60 with the node's flink/blink both 0), which looked
+    // like a boot hang. The ring covers the largest frame limit titles ask
+    // for with room to spare.
+    base_addr = memory->SystemHeapAlloc(kNuiImageFrameNodeSize *
+                                        kNuiImageFrameNodeRingSize);
+    if (!base_addr) {
       return 0;
     }
-    slot.store(addr, std::memory_order_relaxed);
-    XELOGI("Kinect v1 NUI image frame node type={} allocated at {:08X}",
-           image_type, addr);
+    std::memset(memory->TranslateVirtual<uint8_t*>(base_addr), 0,
+                kNuiImageFrameNodeSize * kNuiImageFrameNodeRingSize);
+    slot.store(base_addr, std::memory_order_relaxed);
+    XELOGI(
+        "Kinect v1 NUI image frame node ring type={} allocated at {:08X} "
+        "({} x {} bytes)",
+        image_type, base_addr, kNuiImageFrameNodeRingSize,
+        kNuiImageFrameNodeSize);
   }
+  const uint32_t ring_index =
+      g_nui_image_frame_node_ring_index[image_type].fetch_add(
+          1, std::memory_order_relaxed) %
+      kNuiImageFrameNodeRingSize;
+  const uint32_t addr = base_addr + ring_index * kNuiImageFrameNodeSize;
   auto* p = memory->TranslateVirtual<uint8_t*>(addr);
   if (!p) {
     return 0;
@@ -5375,7 +5597,7 @@ uint32_t GetNuiImageFrameNodeGuestAddress(uint32_t image_type,
   // +0x00 LARGE_INTEGER, +0x08 frame number, +0x0C image type,
   // +0x10 resolution, +0x14 IDirect3DTexture9*, +0x18 flags,
   // +0x1C NUI_IMAGE_VIEW_AREA.
-  std::memset(p, 0, 64);
+  std::memset(p, 0, kNuiImageFrameNodeSize);
   const int64_t timestamp = GetNuiImageTimestamp(image_type);
   const uint32_t frame_number = GetNuiImageFrameNumberForType(image_type);
   xe::store_and_swap<int64_t>(p + 0x00, timestamp);
@@ -5440,9 +5662,18 @@ uint32_t GetNuiColorImageFrameNodeRawAddress() {
 
 bool IsNuiImageFrameNodeGuestAddressForType(uint32_t frame,
                                             uint32_t image_type) {
-  return frame && image_type < kNuiImageTypeCount &&
-         g_nui_image_frame_node_guest_addr_by_type[image_type].load(
-             std::memory_order_relaxed) == frame;
+  if (!frame || image_type >= kNuiImageTypeCount) {
+    return false;
+  }
+  // Any node of this type's ring is a frame we handed out.
+  const uint32_t base = g_nui_image_frame_node_guest_addr_by_type[image_type]
+                            .load(std::memory_order_relaxed);
+  if (!base || frame < base) {
+    return false;
+  }
+  const uint32_t offset = frame - base;
+  return offset < kNuiImageFrameNodeSize * kNuiImageFrameNodeRingSize &&
+         (offset % kNuiImageFrameNodeSize) == 0;
 }
 
 uint32_t GetNuiInjectionState() {
@@ -6060,11 +6291,25 @@ dword_result_t XamNuiIdentityGetEnrollmentInfo_entry(
     return X_E_INVALIDARG;
   }
   information.Zero();
-  if (!IsNuiReady() || enrollment_index != 0) {
+  // One enrollment per PERSON the player-slot registry holds, not just one
+  // overall. Just Dance resolves a player's body through the identity layer -
+  // its Kinect adapter's DeviceId IS an enrollment index
+  // (VisualIdentity::GetIdentitySkeletonIndex, jd18src
+  // Adapter_Kinect_Win32.cpp:243) - so answering "no such user" for every
+  // index but 0 left it with exactly one identity to hand out: two dancers
+  // resolved to the same body and shared one slot and one silhouette. Dance
+  // Central binds by skeleton slot instead, which is why it never cared.
+  // Enrollment index == registry slot, the same source as the skeleton index
+  // and the depth player index.
+  if (!IsNuiReady() || enrollment_index >= kNuiPlayerSlotCount ||
+      !IsNuiPlayerSlotOccupied(enrollment_index)) {
     return X_E_NO_SUCH_USER;
   }
-  information->enrollment_index = 0;
-  information->user_index = 0;
+  information->enrollment_index = enrollment_index.value();
+  // Only the first enrolled body is tied to the signed-in profile; the rest
+  // are guests, which is what a title expects for drop-in players.
+  information->user_index =
+      enrollment_index.value() == 0 ? 0 : kNuiInvalidUserIndex;
   information->flags = kNuiIdentityEnrollSkeletonFlag;
   return X_E_SUCCESS;
 }

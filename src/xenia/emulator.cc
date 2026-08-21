@@ -99,6 +99,12 @@ DEFINE_bool(allow_game_relative_writes, false,
             "generating test data to compare with original hardware. ",
             "General");
 
+DEFINE_bool(offscreen_presenter, false,
+            "Create a presenter even when running without a window, so the "
+            "guest output image can be captured. Used by the GPU trace dump "
+            "tool.",
+            "GPU");
+
 DECLARE_bool(allow_plugins);
 
 DEFINE_int32(priority_class, 0,
@@ -826,6 +832,32 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
       // JD15 getter 82AE49C0 / open 82AE3C00.
       {-0x00000DC0, -0x00001A00, -0x000016D8, kJd4OpenSignature,
        std::size(kJd4OpenSignature)},
+      // Just Dance 3 (55530888, Scimitar engine). Same nuiapi.lib build again
+      // (open = get + 0xC40, release = get + 0x328, bodies identical to Just
+      // Dance 4's modulo relocations), linked at yet another distance from the
+      // skeleton getter. Verified in the basefile: getter 82D6E918, open
+      // 82D6DC28, get 82D6CFE8, release 82D6D310.
+      {-0x00000CF0, -0x00001930, -0x00001608, kJd4OpenSignature,
+       std::size(kJd4OpenSignature)},
+      // Just Dance Kids 2014 (555308C7). Same nuiapi.lib build yet again
+      // (open = get + 0xC40, release = get + 0x328; both bodies 20/26 words
+      // identical to Just Dance 4's, the rest relocations), but this time the
+      // library is linked AFTER the skeleton getter. Verified in the
+      // basefile: getter 82496638, open 82498780, get 82497B40,
+      // release 82497E68.
+      {0x00002148, 0x00001508, 0x00001830, kJd4OpenSignature,
+       std::size(kJd4OpenSignature)},
+      // Dance Central 3 (373307D9), the retail proton-dance3 build. Measured
+      // from the game's own basefile: the only NuiImageStreamOpen in the image
+      // (the sole function carrying both argument checks) is at 0x8280D328
+      // with the skeleton getter at 0x82806990, and open == get + 0xC40 /
+      // release == get + 0x328 like the rest of this nuiapi.lib generation.
+      // Note this triple is the "additional debug nuiapi.lib" one minus 0x208
+      // on ALL THREE entries - the same library linked 0x208 earlier relative
+      // to the skeleton getter, which is why a different DC3 build matched
+      // before and this one silently did not.
+      {0x00006998, 0x00005D58, 0x00006080, kJd4OpenSignature,
+       std::size(kJd4OpenSignature)},
   };
   for (const auto& layout : kLayouts) {
     const uint32_t open = skeleton_getter + layout.open_offset;
@@ -857,6 +889,67 @@ bool FindNuiImageStreamLayout(Memory* memory, uint32_t skeleton_getter,
         "get={:08X} release={:08X}",
         skeleton_getter, open, get, release);
     return true;
+  }
+
+  // Nothing in the table fits. Rather than give up - which costs the title its
+  // entire camera and silhouette while the skeleton keeps working, so it looks
+  // like a tracking bug and not a missing hook - find NuiImageStreamOpen by
+  // its own argument checks and derive the other two from it.
+  //
+  // This is what makes the table optional. Every triple in it was measured by
+  // hand from one build, and a title that relinks the same nuiapi.lib a few
+  // hundred bytes further along (Dance Central 3's retail build sits exactly
+  // 0x208 off the entry above it) silently falls through all of them. The two
+  // checks below are argument validation on fixed registers, so they survive
+  // relinking, and in every image measured so far exactly ONE function carries
+  // both.
+  constexpr uint32_t kOpenFrameLimitCheck = 0x2B060030u;  // cmplwi cr6, r6, 0x30
+  constexpr uint32_t kOpenImageTypeCheck = 0x2B030009u;   // cmplwi cr6, r3, 9
+  // open == get + this, seen across every build of this library; release is
+  // always get + 0x328.
+  constexpr uint32_t kOpenAboveGet[] = {0x00000C40u, 0x00000B90u};
+  constexpr uint32_t kReleaseAboveGet = 0x00000328u;
+  for (uint32_t address = scan_range.begin;
+       scan_range.Contains(address); address += 4) {
+    uint32_t word = 0;
+    if (!NuiReadInstr(memory, address, &word) ||
+        word != kOpenFrameLimitCheck) {
+      continue;
+    }
+    // Walk back to the function entry that owns this check.
+    uint32_t open = 0;
+    for (uint32_t back = 0; back <= 0x400u && back <= address; back += 4) {
+      if (NuiLooksLikeFunctionEntry(memory, address - back)) {
+        open = address - back;
+        break;
+      }
+    }
+    if (!open || !NuiFunctionContainsSequence(memory, open,
+                                              &kOpenImageTypeCheck, 1)) {
+      continue;
+    }
+    for (uint32_t delta : kOpenAboveGet) {
+      if (delta > open) {
+        continue;
+      }
+      const uint32_t get = open - delta;
+      const uint32_t release = get + kReleaseAboveGet;
+      if (!scan_range.Contains(get) || !scan_range.Contains(release) ||
+          !NuiLooksLikeFunctionEntry(memory, get) ||
+          !NuiLooksLikeFunctionEntry(memory, release)) {
+        continue;
+      }
+      *open_out = open;
+      *get_out = get;
+      *release_out = release;
+      XELOGI(
+          "NUI image stream SDK layout found by signature: skeleton={:08X} "
+          "open={:08X} get={:08X} release={:08X} (offsets {:+d} {:+d} {:+d})",
+          skeleton_getter, open, get, release,
+          int32_t(open - skeleton_getter), int32_t(get - skeleton_getter),
+          int32_t(release - skeleton_getter));
+      return true;
+    }
   }
   return false;
 }
@@ -1700,17 +1793,23 @@ void NuiBackoffHotSkeletonNoDataPoll(cpu::ppc::PPCContext* context,
   //
   // The streak is reset by the next real frame, so at 30 Hz it only ever has
   // one sensor period to build up: the threshold has to be well inside that
-  // period to bite. 64 calls is a couple of milliseconds of spinning before we
-  // start pacing, which leaves a title that polls a handful of times per frame
-  // completely untouched.
-  constexpr uint32_t kNoDataSpinThreshold = 64;
+  // period to bite. A handful of free polls keeps titles that legitimately
+  // check a few times per frame completely untouched.
+  constexpr uint32_t kNoDataSpinThreshold = 16;
   if (++no_data_streak < kNoDataSpinThreshold) {
     return;
   }
-  // Bounded at 1 ms on purpose. This runs on a guest thread, so it must slow a
-  // spin loop down without ever stalling one long enough to trip a title's own
-  // timing. One millisecond still caps the loop far below the sensor rate.
-  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  // Then pace, escalating with the streak. A flat 1 ms left Dance Central 2 at
+  // 2558 calls/s (85 per delivered frame: 64 free spins plus ~33 one-ms naps
+  // inside every 33 ms sensor period) - the backoff was working exactly as
+  // designed, the design was just loose. Escalating to 4 ms once a thread has
+  // clearly settled into a spin cuts that to roughly 24 calls per frame while
+  // staying far inside one sensor period, so a frame is never delayed by more
+  // than a few ms and no title's own timing shifts.
+  const uint32_t over_threshold = no_data_streak - kNoDataSpinThreshold;
+  const uint32_t sleep_ms =
+      over_threshold < 8 ? 1u : (over_threshold < 24 ? 2u : 4u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
 }
 
 // Diagnostic: disassemble a guest code range with Xenia's own PPC decoder and
@@ -2244,11 +2343,18 @@ uint32_t HandleNuiSkeletonGetNextFrame(cpu::ppc::PPCContext* context,
     Jd4TraceBinding(memory);
   }
   if (census_n <= 4 || (census_n % 300) == 0) {
+    // calls_per_frame is the number that matters for the spin: one delivered
+    // frame per sensor tick is the floor, anything far above it is a title
+    // burning a core on a zero-timeout poll loop.
+    const uint32_t census_injected_now =
+        census_injected.load(std::memory_order_relaxed);
     XELOGI(
         "NUI skeleton getter census: calls={} injected={} nodata={} "
-        "wait_ms={} result={:08X}",
-        census_n, census_injected.load(std::memory_order_relaxed),
-        census_nodata.load(std::memory_order_relaxed), wait_ms, result);
+        "calls_per_frame={} wait_ms={} result={:08X}",
+        census_n, census_injected_now,
+        census_nodata.load(std::memory_order_relaxed),
+        census_injected_now ? census_n / census_injected_now : census_n,
+        wait_ms, result);
     // Just Dance 4 (555308B5): its NTL x360 driver update (TU2 runtime
     // 0x8288C900) keeps `this` in the nonvolatile r31 and calls the getter
     // with r4 = *(this + 0x6F4) - a POINTER to the frame buffer, not an
@@ -3357,8 +3463,11 @@ X_STATUS Emulator::Setup(
     return result;
   }
 
-  // Add inputSystem to UI
-  imgui_drawer_->LoadInputSystem(input_system_.get());
+  // Add inputSystem to UI. Headless tools (trace dump/viewer) have no ImGui
+  // drawer.
+  if (imgui_drawer_) {
+    imgui_drawer_->LoadInputSystem(input_system_.get());
+  }
 
   XELOGI("{}: Initializing VFS...", __func__);
   // Bring up the virtual filesystem used by the kernel.
@@ -3384,7 +3493,7 @@ X_STATUS Emulator::Setup(
   result = graphics_system_->Setup(
       processor_.get(), kernel_state_.get(),
       display_window_ ? &display_window_->app_context() : nullptr,
-      display_window_ != nullptr);
+      display_window_ != nullptr || cvars::offscreen_presenter);
   if (result) {
     XELOGE("{}: Failed to setup graphics_system!", __func__);
     return result;

@@ -39,13 +39,6 @@ See the top of [src/xenia/gpu/vulkan/vulkan_gpu_flags.cc](../src/xenia/gpu/vulka
 
 ### Shaders
 
-#### Shader Dumps
-
-Adding `--dump_shaders=path/` will write all translated shaders to the given
-path with names based on input hash (so they'll be stable across runs).
-Binaries containing the original microcode will be placed side-by-side with
-the dumped output to make it easy to pipe to `xe-gpu-shader-compiler`.
-
 #### xe-gpu-shader-compiler
 
 A standalone shader compiler exists to allow for quick shader translation

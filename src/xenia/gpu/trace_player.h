@@ -44,6 +44,11 @@ class TracePlayer : public TraceReader {
   void SeekFrame(int target_frame);
   void SeekCommand(int target_command);
 
+  // Replays the current frame from its start again, optionally keeping the
+  // caches (textures, shaders, shared memory state) from the previous pass to
+  // reproduce steady-state behavior of a running title.
+  void ReplayCurrentFrame(bool clear_caches);
+
   void WaitOnPlayback();
 
  private:

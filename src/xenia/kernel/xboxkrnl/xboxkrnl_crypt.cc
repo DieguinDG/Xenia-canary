@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -21,6 +22,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/string_util.h"
 #include "xenia/base/platform.h"
+#include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
@@ -42,22 +44,25 @@ extern "C" {
 
 DEFINE_string(
     xekeys_derived_key_file, "",
-    "Path to a file supplying the keys the hypervisor derives in "
-    "XeKeysSetKey, for titles that decrypt disc data with them (Dance Central "
-    "2/3, Rock Band). One mapping per line, 'suppliedkeyhex = derivedkeyhex', "
-    "32 hex digits each, '#' for comments. Leave blank to store the supplied "
-    "key verbatim, which is correct for titles that only round-trip their own "
-    "key. Xenia ships no key material; obtain the values from your own "
-    "console.",
+    "File supplying the keys the hypervisor derives in XeKeysSetKey, for "
+    "titles that decrypt disc data with them (Dance Central 2/3, Rock Band). "
+    "One mapping per line, 'suppliedkeyhex = derivedkeyhex', 32 hex digits "
+    "each, '#' for comments. Blank uses keys/xekeys.txt next to the emulator, "
+    "and a relative path resolves inside that same keys folder. With no file "
+    "the supplied key is stored verbatim, which is correct for titles that "
+    "only round-trip their own key. Xenia ships no key material; obtain the "
+    "values from your own console.",
     "Kernel");
 
 DEFINE_string(
     xekeys_hv_key_material_file, "",
-    "Path to a 1794-byte dump of the hypervisor key material XeKeysSetKey "
-    "hashes the title's key against, which lets Xenia derive the slot key for "
-    "any title instead of needing one precomputed entry per key in "
-    "xekeys_derived_key_file. See the comment above XeKeysHvSetTitleKey for the "
-    "layout. Xenia ships no key material; dump it from your own console.",
+    "1794-byte dump of the hypervisor key material XeKeysSetKey hashes the "
+    "title's key against, which lets Xenia derive the slot key for any title "
+    "instead of needing one precomputed entry per key in "
+    "xekeys_derived_key_file. See the comment above XeKeysHvSetTitleKey for "
+    "the layout. Blank uses keys/hv_key_material.bin next to the emulator, and "
+    "a relative path resolves inside that same keys folder. Xenia ships no key "
+    "material; dump it from your own console.",
     "Kernel");
 
 namespace xe {
@@ -1229,19 +1234,65 @@ static bool XeKeyFromHex(std::string_view raw_hex, XeKey16* out_key) {
   return true;
 }
 
+// Key material is per-console, so it is never shipped with a build: it lives in
+// a "keys" folder next to the emulator that the user fills in themselves. An
+// absolute cvar value is honoured as-is, a relative one resolves inside that
+// folder, and a blank one takes the folder's default file name.
+// The storage root and the executable folder are the same thing for a portable
+// build, and differ otherwise, so both are searched: a build handed to someone
+// else carries its keys alongside the .exe even when the config lives in the
+// user's documents folder.
+static std::vector<std::filesystem::path> XeKeysFolders() {
+  std::vector<std::filesystem::path> folders;
+  const Emulator* emulator =
+      kernel_state() ? kernel_state()->emulator() : nullptr;
+  if (emulator && !emulator->storage_root().empty()) {
+    folders.push_back(emulator->storage_root() / "keys");
+  }
+  const std::filesystem::path executable_folder =
+      xe::filesystem::GetExecutableFolder() / "keys";
+  if (folders.empty() || folders.front() != executable_folder) {
+    folders.push_back(executable_folder);
+  }
+  return folders;
+}
+
+static std::filesystem::path XeKeysResolvePath(const std::string& value,
+                                               const char* default_name) {
+  const std::filesystem::path relative =
+      value.empty() ? std::filesystem::path(default_name) : xe::to_path(value);
+  if (relative.is_absolute()) {
+    return relative;
+  }
+  const std::vector<std::filesystem::path> folders = XeKeysFolders();
+  for (const std::filesystem::path& folder : folders) {
+    std::filesystem::path candidate = folder / relative;
+    if (std::filesystem::exists(candidate)) {
+      return candidate;
+    }
+  }
+  // Nothing there; name the first folder so the log points at where to put it.
+  return folders.front() / relative;
+}
+
 // supplied key (hex) -> derived slot key, loaded once from
 // cvars::xekeys_derived_key_file.
 static const std::map<std::string, XeKey16>& XeKeysDerivedKeyTable() {
   static std::map<std::string, XeKey16> table;
   static std::once_flag loaded;
   std::call_once(loaded, []() {
-    if (cvars::xekeys_derived_key_file.empty()) {
-      return;
-    }
-    std::ifstream file(xe::to_path(cvars::xekeys_derived_key_file));
+    const std::filesystem::path path =
+        XeKeysResolvePath(cvars::xekeys_derived_key_file, "xekeys.txt");
+    const std::string path_utf8 = xe::path_to_utf8(path);
+    std::ifstream file(path);
     if (!file) {
-      XELOGW("XeKeysSetKey: could not open xekeys_derived_key_file '{}'",
-             cvars::xekeys_derived_key_file);
+      // Absent by default - only worth a warning when one was asked for.
+      if (cvars::xekeys_derived_key_file.empty()) {
+        XELOGD("XeKeysSetKey: no derived key file at '{}'", path_utf8);
+      } else {
+        XELOGW("XeKeysSetKey: could not open xekeys_derived_key_file '{}'",
+               path_utf8);
+      }
       return;
     }
     std::string line;
@@ -1256,7 +1307,7 @@ static const std::map<std::string, XeKey16>& XeKeysDerivedKeyTable() {
       if (split == std::string::npos) {
         if (!xe::string_util::trim(line).empty()) {
           XELOGW("XeKeysSetKey: ignoring malformed line {} of '{}'",
-                 line_number, cvars::xekeys_derived_key_file);
+                 line_number, path_utf8);
         }
         continue;
       }
@@ -1268,13 +1319,13 @@ static const std::map<std::string, XeKey16>& XeKeysDerivedKeyTable() {
       if (!XeKeyFromHex(supplied, &supplied_key) ||
           !XeKeyFromHex(derived, &derived_key)) {
         XELOGW("XeKeysSetKey: ignoring malformed line {} of '{}'", line_number,
-               cvars::xekeys_derived_key_file);
+               path_utf8);
         continue;
       }
       table[XeKeyToHex(supplied_key)] = derived_key;
     }
     XELOGI("XeKeysSetKey: loaded {} derived key(s) from '{}'", table.size(),
-           cvars::xekeys_derived_key_file);
+           path_utf8);
   });
   return table;
 }
@@ -1343,14 +1394,17 @@ static const std::vector<uint8_t>& XeKeysHvKeyMaterial() {
   static std::vector<uint8_t> material;
   static std::once_flag loaded;
   std::call_once(loaded, []() {
-    if (cvars::xekeys_hv_key_material_file.empty()) {
-      return;
-    }
-    std::ifstream file(xe::to_path(cvars::xekeys_hv_key_material_file),
-                       std::ios::binary);
+    const std::filesystem::path path = XeKeysResolvePath(
+        cvars::xekeys_hv_key_material_file, "hv_key_material.bin");
+    const std::string path_utf8 = xe::path_to_utf8(path);
+    std::ifstream file(path, std::ios::binary);
     if (!file) {
-      XELOGW("XeKeysSetKey: could not open xekeys_hv_key_material_file '{}'",
-             cvars::xekeys_hv_key_material_file);
+      if (cvars::xekeys_hv_key_material_file.empty()) {
+        XELOGD("XeKeysSetKey: no hypervisor key material at '{}'", path_utf8);
+      } else {
+        XELOGW("XeKeysSetKey: could not open xekeys_hv_key_material_file '{}'",
+               path_utf8);
+      }
       return;
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)),
@@ -1359,7 +1413,7 @@ static const std::vector<uint8_t>& XeKeysHvKeyMaterial() {
       XELOGE(
           "XeKeysSetKey: xekeys_hv_key_material_file '{}' is {} bytes, expected "
           "{}; ignoring it.",
-          cvars::xekeys_hv_key_material_file, data.size(), kHvKeyMaterialSize);
+          path_utf8, data.size(), kHvKeyMaterialSize);
       return;
     }
     if (!std::equal(std::begin(kXex2RetailKey), std::end(kXex2RetailKey),
@@ -1368,12 +1422,12 @@ static const std::vector<uint8_t>& XeKeysHvKeyMaterial() {
           "XeKeysSetKey: xekeys_hv_key_material_file '{}' does not carry the "
           "XEX2 retail key at offset 0x{:X}, so the buffers are in the wrong "
           "order or the dump is not from a retail hypervisor; ignoring it.",
-          cvars::xekeys_hv_key_material_file, kHvKeyMaterialXex2KeyOffset);
+          path_utf8, kHvKeyMaterialXex2KeyOffset);
       return;
     }
     material = std::move(data);
     XELOGI("XeKeysSetKey: loaded hypervisor key material from '{}'",
-           cvars::xekeys_hv_key_material_file);
+           path_utf8);
   });
   return material;
 }

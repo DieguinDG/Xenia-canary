@@ -311,6 +311,19 @@ dword_result_t XexLoadImageHeaders_entry(pointer_t<X_ANSI_STRING> path,
     result_status = X_STATUS_BUFFER_TOO_SMALL;
   }
 
+  // The real kernel returns the header with the security-info offset at +0x10
+  // fixed up into an absolute pointer. Titles depend on that: Just Dance 3's
+  // boot DRM check reads [header+0x10] and dereferences it directly
+  // (memcpy(dst, security_info + 0x140, 0x10) = the media ID), so leaving the
+  // raw file-relative offset (0xA8) had it copying from near-null and killed
+  // the boot thread with an access violation.
+  if (result_status == X_STATUS_SUCCESS) {
+    const uint32_t security_offset = header->security_offset;
+    if (security_offset && security_offset < header->header_size) {
+      header->security_offset = header.guest_address() + security_offset;
+    }
+  }
+
   vfs_file->Destroy();
   return result_status;
 }

@@ -818,12 +818,6 @@ class Shader {
       host_disassembly_ = std::move(disassembly);
     }
 
-    // For dumping after translation. Dumps the shader's translated code, and,
-    // if available, translated disassembly, to files in the given directory
-    // based on ucode hash. Returns {binary path, disassembly path if written}.
-    std::pair<std::filesystem::path, std::filesystem::path> Dump(
-        const std::filesystem::path& base_path, const char* path_prefix) const;
-
    protected:
     Translation(Shader& shader, uint64_t modification)
         : shader_(shader), modification_(modification) {}
@@ -1022,13 +1016,6 @@ class Shader {
     return ucode_storage_index_.compare_exchange_strong(
         expected, new_index, std::memory_order_relaxed);
   }
-
-  // Dumps the shader's microcode binary and, if analyzed, disassembly, to files
-  // in the given directory based on ucode hash. Returns the name of the written
-  // file. Can be called at any time, doesn't require the shader to be
-  // translated. Returns {binary path, disassembly path if written}.
-  std::pair<std::filesystem::path, std::filesystem::path> DumpUcode(
-      const std::filesystem::path& base_path) const;
 
  protected:
   friend class ShaderTranslator;

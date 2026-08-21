@@ -21,6 +21,7 @@ DECLARE_int32(xam_nui_skeleton_tracking_flags);
 DECLARE_bool(xam_nui_drive_tracked_skeletons);
 DECLARE_bool(xam_nui_multiplayer_identity);
 DECLARE_double(xam_nui_player_slot_grace_seconds);
+DECLARE_bool(xam_nui_multiplex_skeletons);
 DECLARE_bool(xam_nui_skeleton_poll_backoff);
 DECLARE_bool(xam_nui_silhouette_segment);
 DECLARE_bool(xam_nui_depth_test_pattern);

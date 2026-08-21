@@ -169,6 +169,19 @@ DEFINE_double(
     "Set to 0 to release a slot as soon as the body is gone.",
     "Kernel");
 DEFINE_bool(
+    xam_nui_multiplex_skeletons, true,
+    "Share the sensor's two full-skeleton slots among three or more people. "
+    "A Kinect v1 solves joints for at most two bodies at a time (the XDK's "
+    "NUI_SKELETON_MAX_TRACKED_COUNT is 2) and reports the rest position-only, "
+    "so with a third player in frame the first two would hold both slots "
+    "forever and the newcomer would never get a skeleton - the title cannot "
+    "recognise them at all. Consoles have the same sensor; Just Dance's own "
+    "engine time-slices the slots across everyone and replays each body's last "
+    "joints while it waits its turn, which is what this reproduces for every "
+    "title. With two or fewer people nothing changes. Disable to hand both "
+    "slots to the first two bodies and leave everyone else position-only.",
+    "Kernel");
+DEFINE_bool(
     xam_nui_skeleton_poll_backoff, true,
     "Throttle a title that busy-spins on the NUI skeleton getter. Titles poll "
     "NuiSkeletonGetNextFrame with a zero timeout in a tight loop; a measured "

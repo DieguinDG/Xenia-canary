@@ -318,12 +318,6 @@ void Shader::AnalyzeUcode(StringBuffer& ucode_disasm_buffer) {
   }
 
   is_ucode_analyzed_ = true;
-
-  // An empty shader can be created internally by shader translators as a dummy,
-  // don't dump it.
-  if (!cvars::dump_shaders.empty() && !ucode_data().empty()) {
-    DumpUcode(cvars::dump_shaders);
-  }
 }
 
 uint32_t Shader::GetInterpolatorInputMask(reg::SQ_PROGRAM_CNTL sq_program_cntl,

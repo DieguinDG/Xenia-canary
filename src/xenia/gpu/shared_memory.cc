@@ -290,13 +290,22 @@ void SharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length) {
   uint32_t page_first = start >> page_size_log2_;
   uint32_t page_last = end >> page_size_log2_;
 
+  // Mark the range as valid (so pages are not reuploaded until modified by the
+  // CPU) and watch it so the CPU can reuse it and this will be caught.
+  //
+  // This MUST happen before the watches are fired. A watch callback loads the
+  // resolved data into a texture synchronously, and that goes through
+  // RequestRange -> UploadRanges; with the pages still marked invalid at that
+  // point, the upload copies stale guest RAM over the data the GPU just
+  // resolved. Dance Central's post-processing chain shows it plainly: every
+  // resolve was immediately followed by an upload of the identical range, and
+  // the render targets read back as uniform 0xFF, which the bloom composite
+  // then smeared over the frame.
+  MakeRangeValid(start, length, true);
+
   // Trigger modification callbacks so, for instance, resolved data is loaded to
   // the texture.
   FireWatches(page_first, page_last, true);
-
-  // Mark the range as valid (so pages are not reuploaded until modified by the
-  // CPU) and watch it so the CPU can reuse it and this will be caught.
-  MakeRangeValid(start, length, true);
 }
 
 bool SharedMemory::AllocateSparseHostGpuMemoryRange(

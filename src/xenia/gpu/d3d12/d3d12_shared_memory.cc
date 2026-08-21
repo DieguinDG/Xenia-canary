@@ -9,6 +9,7 @@
 
 #include "xenia/gpu/d3d12/d3d12_shared_memory.h"
 
+#include <atomic>
 #include <cstring>
 
 #include "xenia/base/assert.h"
@@ -381,9 +382,30 @@ bool D3D12SharedMemory::UploadRanges(
           backed = true;
         }
         if (!backed) {
-          XELOGE("Invalid upload range for GPU: {:08X} length {:08X}",
-                 upload_range_start, upload_range_length);
-          return false;
+          // Skip just THIS range instead of failing the whole call.
+          // UploadRanges is handed every range a draw needs at once, so
+          // bailing out takes down every OTHER range queued with it: one
+          // stray fetch at unallocated memory leaves completely unrelated
+          // textures non-resident for that draw. Dance Central 3 does exactly
+          // that - three unbackable ranges around 16FF4000, in the same pool
+          // as the silhouette panel's palette textures, and with the early
+          // return the silhouette draw got nothing.
+          //
+          // Skipping (rather than uploading anyway) is deliberate: a range can
+          // read as unmapped because the guest RELEASED it, and BaseHeap
+          // ::Release host-protects those pages kNoAccess, so copying from
+          // them would kill the host process outright. The range simply stays
+          // invalid and is retried on the next draw.
+          static std::atomic<uint32_t> invalid_range_count{0};
+          uint32_t invalid_n =
+              invalid_range_count.fetch_add(1, std::memory_order_relaxed);
+          if (invalid_n < 16 || (invalid_n & 511) == 0) {
+            XELOGE(
+                "Invalid upload range for GPU: {:08X} length {:08X} "
+                "(skipped, other ranges still uploaded)",
+                range_start_addr, length_bytes);
+          }
+          continue;
         }
       }
     }
