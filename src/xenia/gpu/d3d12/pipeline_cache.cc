@@ -3188,6 +3188,25 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
             }
             return;
           }
+          // A destination factor that is neither ZERO nor ONE means the
+          // console scales down whatever is already in the render target -
+          // MIN/MAX cannot express that here at all, and dropping it is what
+          // is actually visible: Dance Central's glow mask is built with
+          // MAX(src * SRC_ALPHA, dst * INV_SRC_ALPHA), so without the decay
+          // the mask only ever climbs, and a moving highlight leaves a
+          // saturated trail that the bloom pass blows out.
+          //
+          // ADD does honor both factors, and for MAX it is the closest
+          // fixed-function stand-in: it agrees exactly wherever either term
+          // is zero (so a fully transparent or fully opaque source is still
+          // correct), and elsewhere it overshoots by at most the smaller of
+          // the two terms, where the factor-less MIN/MAX can be off by far
+          // more. Kept to MAX only - for MIN, a sum is not remotely the same
+          // shape, so those keep the old behavior.
+          if (is_max && dest_factor != D3D12_BLEND_ONE) {
+            op_out = D3D12_BLEND_OP_ADD;
+            return;
+          }
           // Not expressible - fall back to the factor-less MIN/MAX.
           src_factor = D3D12_BLEND_ONE;
           dest_factor = D3D12_BLEND_ONE;
